@@ -45,7 +45,8 @@ fun BridgeScreen(
     onSelectPreset: (Set<MetricCategory>) -> Unit,
     onSelectRange: (SyncRangePreset) -> Unit,
     onStartSync: () -> Unit,
-    onClearLogs: () -> Unit
+    onClearLogs: () -> Unit,
+    onDismissCrashTrace: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
 
@@ -117,6 +118,17 @@ fun BridgeScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 0. Last Crash Trace Diagnostic Card (if any)
+            if (state.lastCrashTrace != null) {
+                item {
+                    CrashTraceCard(
+                        trace = state.lastCrashTrace,
+                        onCopy = { clipboard.setText(AnnotatedString(state.lastCrashTrace)) },
+                        onDismiss = onDismissCrashTrace
+                    )
+                }
+            }
+
             // 1. Connection & Permissions Card
             item {
                 PermissionsStatusCard(
@@ -179,6 +191,62 @@ fun BridgeScreen(
             }
 
             item { Spacer(Modifier.height(12.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun CrashTraceCard(
+    trace: String,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "检测到上次闪退日志（点右侧复制）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                Row {
+                    IconButton(onClick = onCopy) {
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "复制闪退日志",
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Default.DeleteSweep,
+                            contentDescription = "清除",
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+            Text(
+                text = trace.lines().take(12).joinToString("\n"),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp
+                ),
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
         }
     }
 }

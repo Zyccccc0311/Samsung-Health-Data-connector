@@ -56,7 +56,8 @@ class MainActivity : ComponentActivity() {
                     onSelectPreset = { viewModel.selectPreset(it) },
                     onSelectRange = { viewModel.selectRange(it) },
                     onStartSync = { viewModel.startManualSync() },
-                    onClearLogs = { viewModel.clearLogs() }
+                    onClearLogs = { viewModel.clearLogs() },
+                    onDismissCrashTrace = { viewModel.dismissCrashTrace() }
                 )
             }
         }

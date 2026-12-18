@@ -2,10 +2,12 @@ package com.shbridge.app.sync
 
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
+import com.samsung.android.sdk.health.data.error.HealthDataException
 import com.shbridge.app.healthconnect.HealthConnectMapper
 import com.shbridge.app.healthconnect.HealthConnectWriter
 import com.shbridge.app.model.*
 import com.shbridge.app.samsung.SamsungHealthReader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -80,8 +82,10 @@ class BridgeSyncManager(
                     onLog = onLog
                 )
                 onMetricUpdate(result)
-            } catch (e: Exception) {
-                val msg = e.message ?: e::class.java.simpleName
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = formatError(t)
                 onLog(LogLevel.ERROR, "[${category.title}] 失败: $msg")
                 onMetricUpdate(
                     MetricSyncResult(
@@ -387,6 +391,13 @@ class BridgeSyncManager(
         }
 
         return results.sortedBy { it.time }
+    }
+
+    private fun formatError(t: Throwable): String {
+        if (t is HealthDataException) {
+            return "SamsungSDK(code=${t.errorCode}): ${t.errorMessage ?: t.message}"
+        }
+        return "${t::class.java.simpleName}: ${t.message ?: "unknown"}"
     }
 
     private fun success(cat: MetricCategory, read: Int, written: Int) = MetricSyncResult(

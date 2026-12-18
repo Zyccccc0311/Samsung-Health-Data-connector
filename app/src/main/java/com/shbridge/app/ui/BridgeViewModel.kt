@@ -4,11 +4,15 @@ import android.app.Activity
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.samsung.android.sdk.health.data.error.HealthDataException
+import com.samsung.android.sdk.health.data.error.ResolvablePlatformException
+import com.shbridge.app.BridgeApplication
 import com.shbridge.app.healthconnect.HealthConnectAvailability
 import com.shbridge.app.healthconnect.HealthConnectWriter
 import com.shbridge.app.model.*
 import com.shbridge.app.samsung.SamsungHealthReader
 import com.shbridge.app.sync.BridgeSyncManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,7 +36,8 @@ data class BridgeUiState(
     val selectedRange: SyncRangePreset = SyncRangePreset.LAST_7_DAYS,
     val results: Map<MetricCategory, MetricSyncResult> = emptyMap(),
     val isSyncing: Boolean = false,
-    val logs: List<SyncLogEntry> = emptyList()
+    val logs: List<SyncLogEntry> = emptyList(),
+    val lastCrashTrace: String? = null
 )
 
 class BridgeViewModel(application: Application) : AndroidViewModel(application) {
@@ -46,7 +51,16 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<BridgeUiState> = _uiState.asStateFlow()
 
     init {
+        val lastCrash = BridgeApplication.getLastCrashTrace(application)
+        if (lastCrash != null) {
+            _uiState.update { it.copy(lastCrashTrace = lastCrash) }
+        }
         refreshStatus()
+    }
+
+    fun dismissCrashTrace() {
+        BridgeApplication.clearLastCrashTrace(getApplication())
+        _uiState.update { it.copy(lastCrashTrace = null) }
     }
 
     fun refreshStatus() {
@@ -117,10 +131,20 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             result.onSuccess { granted ->
                 appendLog(LogLevel.SUCCESS, "Samsung Health 授权返回：已授予 ${granted.size} 项权限。")
             }.onFailure { err ->
-                appendLog(
-                    LogLevel.ERROR,
-                    "Samsung Health 授权失败：${err.message ?: err::class.java.simpleName}（请确认已开启 Developer mode for Data Read）"
-                )
+                if (err is ResolvablePlatformException && err.hasResolution) {
+                    appendLog(LogLevel.WARN, "Samsung Health 需要平台处理（code=${err.errorCode}），正在拉起解决界面...")
+                    runCatching { err.resolve(activity) }
+                } else {
+                    val detail = if (err is HealthDataException) {
+                        "code=${err.errorCode}, ${err.errorMessage ?: err.message}"
+                    } else {
+                        "${err::class.java.simpleName}: ${err.message}"
+                    }
+                    appendLog(
+                        LogLevel.ERROR,
+                        "Samsung Health 授权失败：$detail（请确认已开启 Developer mode for Data Read）"
+                    )
+                }
             }
             refreshStatus()
         }
@@ -201,8 +225,15 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                         appendLog(level, msg)
                     }
                 )
-            } catch (e: Exception) {
-                appendLog(LogLevel.ERROR, "同步过程异常中断: ${e.message ?: e::class.java.simpleName}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val detail = if (t is HealthDataException) {
+                    "SamsungSDK(code=${t.errorCode}): ${t.errorMessage ?: t.message}"
+                } else {
+                    "${t::class.java.simpleName}: ${t.message}"
+                }
+                appendLog(LogLevel.ERROR, "同步过程异常中断: $detail")
             } finally {
                 _uiState.update { it.copy(isSyncing = false) }
                 refreshStatus()

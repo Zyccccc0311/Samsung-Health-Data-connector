@@ -34,7 +34,6 @@ class SamsungHealthReader(private val context: Context) {
 
     companion object {
         const val SAMSUNG_HEALTH_PACKAGE = "com.sec.android.app.shealth"
-        private const val PAGE_SIZE = 500
     }
 
     private val store: HealthDataStore by lazy {
@@ -158,7 +157,6 @@ class SamsungHealthReader(private val context: Context) {
             DataType.StepsType.TOTAL.requestBuilder
                 .setLocalTimeFilterWithGroup(filter, group)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -197,7 +195,6 @@ class SamsungHealthReader(private val context: Context) {
                 DataType.ActivitySummaryType.TOTAL_ACTIVE_CALORIES_BURNED.requestBuilder
                     .setLocalTimeFilterWithGroup(filter, group)
                     .setOrdering(Ordering.ASC)
-                    .setPageSize(PAGE_SIZE)
                     .apply { if (token != null) setPageToken(token) }
                     .build()
             }
@@ -215,7 +212,6 @@ class SamsungHealthReader(private val context: Context) {
                 DataType.ActivitySummaryType.TOTAL_CALORIES_BURNED.requestBuilder
                     .setLocalTimeFilterWithGroup(filter, group)
                     .setOrdering(Ordering.ASC)
-                    .setPageSize(PAGE_SIZE)
                     .apply { if (token != null) setPageToken(token) }
                     .build()
             }
@@ -233,7 +229,6 @@ class SamsungHealthReader(private val context: Context) {
                 DataType.ActivitySummaryType.TOTAL_DISTANCE.requestBuilder
                     .setLocalTimeFilterWithGroup(filter, group)
                     .setOrdering(Ordering.ASC)
-                    .setPageSize(PAGE_SIZE)
                     .apply { if (token != null) setPageToken(token) }
                     .build()
             }
@@ -272,7 +267,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.HEART_RATE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -322,7 +316,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.SLEEP.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -391,7 +384,6 @@ class SamsungHealthReader(private val context: Context) {
                 DataTypes.BLOOD_OXYGEN.readDataRequestBuilder
                     .setLocalTimeFilter(filter)
                     .setOrdering(Ordering.ASC)
-                    .setPageSize(PAGE_SIZE)
                     .apply { if (token != null) setPageToken(token) }
                     .build()
             }
@@ -472,7 +464,6 @@ class SamsungHealthReader(private val context: Context) {
                 DataTypes.SKIN_TEMPERATURE.readDataRequestBuilder
                     .setLocalTimeFilter(filter)
                     .setOrdering(Ordering.ASC)
-                    .setPageSize(PAGE_SIZE)
                     .apply { if (token != null) setPageToken(token) }
                     .build()
             }
@@ -547,7 +538,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.BODY_TEMPERATURE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -577,7 +567,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.BODY_COMPOSITION.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -634,7 +623,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.BLOOD_PRESSURE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -669,7 +657,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.BLOOD_GLUCOSE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -732,7 +719,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.FLOORS_CLIMBED.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -765,7 +751,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.EXERCISE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -869,7 +854,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.WATER_INTAKE.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }
@@ -902,7 +886,6 @@ class SamsungHealthReader(private val context: Context) {
             DataTypes.NUTRITION.readDataRequestBuilder
                 .setLocalTimeFilter(filter)
                 .setOrdering(Ordering.ASC)
-                .setPageSize(PAGE_SIZE)
                 .apply { if (token != null) setPageToken(token) }
                 .build()
         }

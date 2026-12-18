@@ -6,6 +6,7 @@ import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
 import com.shbridge.app.model.MetricCategory
+import kotlinx.coroutines.CancellationException
 
 enum class HealthConnectAvailability {
     AVAILABLE,
@@ -121,14 +122,18 @@ class HealthConnectWriter(private val context: Context) {
             try {
                 val resp = client.insertRecords(chunk)
                 written += resp.recordIdsList.size
-            } catch (chunkErr: Exception) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (chunkErr: Throwable) {
                 // Retry record-by-record to isolate any single invalid sample
                 var chunkFailures = 0
                 for (record in chunk) {
                     try {
                         val resp = client.insertRecords(listOf(record))
                         written += resp.recordIdsList.size
-                    } catch (singleErr: Exception) {
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (singleErr: Throwable) {
                         chunkFailures++
                         if (chunkFailures <= 3) {
                             onWarning(
