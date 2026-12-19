@@ -10,12 +10,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -99,7 +95,7 @@ fun BridgeScreen(
                             Spacer(Modifier.width(10.dp))
                             Text("正在同步中，请保持在前台...")
                         } else {
-                            Icon(Icons.Default.Sync, contentDescription = null)
+                            Icon(BridgeIcons.Sync, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 "立即同步所选 ${state.selectedCategories.size} 类指标（${state.selectedRange.label}）",
@@ -225,14 +221,14 @@ private fun CrashTraceCard(
                 Row {
                     IconButton(onClick = onCopy) {
                         Icon(
-                            Icons.Default.ContentCopy,
+                            BridgeIcons.ContentCopy,
                             contentDescription = "复制闪退日志",
                             tint = MaterialTheme.colorScheme.onErrorContainer
                         )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(
-                            Icons.Default.DeleteSweep,
+                            BridgeIcons.DeleteSweep,
                             contentDescription = "清除",
                             tint = MaterialTheme.colorScheme.onErrorContainer
                         )
@@ -522,7 +518,7 @@ private fun MetricRowCard(
                         modifier = Modifier.size(20.dp)
                     )
                     MetricSyncStatus.ERROR -> Icon(
-                        Icons.Default.Error,
+                        BridgeIcons.Error,
                         contentDescription = "错误",
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(20.dp)
@@ -591,10 +587,10 @@ private fun SyncLogsCard(
                 )
                 Row {
                     IconButton(onClick = onCopy, enabled = logs.isNotEmpty()) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "复制日志")
+                        Icon(BridgeIcons.ContentCopy, contentDescription = "复制日志")
                     }
                     IconButton(onClick = onClear, enabled = logs.isNotEmpty()) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "清空日志")
+                        Icon(BridgeIcons.DeleteSweep, contentDescription = "清空日志")
                     }
                 }
             }
