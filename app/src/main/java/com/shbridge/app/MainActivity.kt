@@ -47,6 +47,8 @@ class MainActivity : ComponentActivity() {
                         val perms = viewModel.getRequiredHealthConnectPermissions()
                         if (perms.isNotEmpty()) {
                             hcPermissionLauncher.launch(perms)
+                        } else {
+                            viewModel.onEmptyHealthConnectPermissionRequest()
                         }
                     },
                     onOpenHcSettings = {

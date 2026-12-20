@@ -7,6 +7,7 @@ import android.os.Build
 import com.samsung.android.sdk.health.data.HealthDataService
 import com.samsung.android.sdk.health.data.HealthDataStore
 import com.samsung.android.sdk.health.data.data.AggregatedData
+import com.samsung.android.sdk.health.data.data.AssociatedDataPoints
 import com.samsung.android.sdk.health.data.data.HealthDataPoint
 import com.samsung.android.sdk.health.data.permission.AccessType
 import com.samsung.android.sdk.health.data.permission.Permission
@@ -20,10 +21,14 @@ import com.samsung.android.sdk.health.data.request.LocalTimeGroupUnit
 import com.samsung.android.sdk.health.data.request.Ordering
 import com.samsung.android.sdk.health.data.request.ReadDataRequest
 import com.shbridge.app.model.*
+import kotlinx.coroutines.CancellationException
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.temporal.ChronoUnit
+import kotlin.math.roundToInt
 
 /**
  * Strongly-typed reader for Samsung Health Data SDK 1.1.0 (Read-only).
@@ -146,10 +151,38 @@ class SamsungHealthReader(private val context: Context) {
         return all
     }
 
+    private suspend fun readAllAssociatedPages(
+        uidBatch: List<String>,
+        associateType: DataType.SleepType.Associates
+    ): List<AssociatedDataPoints> {
+        if (uidBatch.isEmpty()) return emptyList()
+        val idFilter = IdFilter.builder().apply {
+            uidBatch.forEach { addDataUid(it) }
+        }.build()
+
+        val all = mutableListOf<AssociatedDataPoints>()
+        var token: String? = null
+        do {
+            val req = DataTypes.SLEEP.associatedReadRequestBuilder
+                .setIdFilter(idFilter)
+                .addAssociatedDataType(associateType)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+            val response = store.readAssociatedData(req)
+            all.addAll(response.dataList)
+            token = response.pageToken
+        } while (!token.isNullOrEmpty())
+        return all
+    }
+
     // -------------------------------------------------------------------------
     // 1. Steps (Hourly Aggregated)
     // -------------------------------------------------------------------------
-    suspend fun readHourlySteps(start: LocalDateTime, end: LocalDateTime): List<BridgeStepBucket> {
+    suspend fun readHourlySteps(
+        start: LocalDateTime,
+        end: LocalDateTime,
+        maxInstant: Instant = Instant.now()
+    ): List<BridgeStepBucket> {
         val filter = LocalTimeFilter.of(start, end)
         val group = LocalTimeGroup.of(LocalTimeGroupUnit.HOURLY, 1)
 
@@ -161,19 +194,26 @@ class SamsungHealthReader(private val context: Context) {
                 .build()
         }
 
-        return rows.mapNotNull { agg ->
-            val count = agg.value ?: return@mapNotNull null
-            if (count <= 0L) return@mapNotNull null
+        val byBucketId = LinkedHashMap<String, BridgeStepBucket>()
+        rows.forEach { agg ->
+            val count = agg.value ?: return@forEach
+            if (count !in 1L..1_000_000L) return@forEach
             val sTime = agg.startTime
-            val eTime = agg.endTime.takeIf { it.isAfter(sTime) } ?: sTime.plusSeconds(3600)
-            BridgeStepBucket(
-                id = "steps_${sTime.toEpochMilli()}_${eTime.toEpochMilli()}",
+            if (sTime.isAfter(maxInstant)) return@forEach
+            val rawEnd = agg.endTime.takeIf { it.isAfter(sTime) } ?: sTime.plusSeconds(3600)
+            val eTime = minOf(rawEnd, maxInstant)
+            if (eTime.toEpochMilli() <= sTime.toEpochMilli()) return@forEach
+            val hourStartMillis = sTime.truncatedTo(ChronoUnit.HOURS).toEpochMilli()
+            val bucketId = "steps_1h_$hourStartMillis"
+            byBucketId[bucketId] = BridgeStepBucket(
+                id = bucketId,
                 startTime = sTime,
                 endTime = eTime,
                 zoneOffset = offsetFor(sTime),
                 count = count
             )
         }
+        return byBucketId.values.sortedBy { it.startTime }
     }
 
     // -------------------------------------------------------------------------
@@ -181,81 +221,98 @@ class SamsungHealthReader(private val context: Context) {
     // -------------------------------------------------------------------------
     suspend fun readDailyActivitySummary(
         start: LocalDateTime,
-        end: LocalDateTime
+        end: LocalDateTime,
+        maxInstant: Instant = Instant.now()
     ): List<BridgeActivitySummary> {
         val filter = LocalTimeFilter.of(start, end)
         val group = LocalTimeGroup.of(LocalTimeGroupUnit.DAILY, 1)
 
-        val activeCalByWindow = mutableMapOf<Pair<Instant, Instant>, Double>()
-        val totalCalByWindow = mutableMapOf<Pair<Instant, Instant>, Double>()
-        val distByWindow = mutableMapOf<Pair<Instant, Instant>, Double>()
+        data class DayAccum(
+            var startTime: Instant,
+            var endTime: Instant,
+            var activeCaloriesKcal: Double? = null,
+            var totalCaloriesKcal: Double? = null,
+            var distanceMeters: Double? = null
+        )
 
-        runCatching {
-            aggregateAllPages { token ->
-                DataType.ActivitySummaryType.TOTAL_ACTIVE_CALORIES_BURNED.requestBuilder
-                    .setLocalTimeFilterWithGroup(filter, group)
-                    .setOrdering(Ordering.ASC)
-                    .apply { if (token != null) setPageToken(token) }
-                    .build()
+        val byDate = LinkedHashMap<LocalDate, DayAccum>()
+
+        fun recordDayMetric(
+            agg: AggregatedData<*>,
+            value: Double,
+            apply: DayAccum.(Double) -> Unit
+        ) {
+            if (!value.isFinite() || value !in 0.001..1_000_000.0) return
+            val sTime = agg.startTime
+            if (sTime.isAfter(maxInstant)) return
+            val rawEnd = agg.endTime.takeIf { it.isAfter(sTime) } ?: sTime.plusSeconds(86400)
+            val eTime = minOf(rawEnd, maxInstant)
+            if (eTime.toEpochMilli() <= sTime.toEpochMilli()) return
+
+            val date = try {
+                agg.getStartLocalDateTime().toLocalDate()
+            } catch (_: Throwable) {
+                sTime.atZone(ZoneId.systemDefault()).toLocalDate()
             }
-        }.getOrNull()?.forEach { agg ->
+
+            val existing = byDate[date]
+            if (existing == null) {
+                byDate[date] = DayAccum(startTime = sTime, endTime = eTime).also { it.apply(value) }
+            } else {
+                existing.startTime = minOf(existing.startTime, sTime)
+                existing.endTime = maxOf(existing.endTime, eTime)
+                existing.apply(value)
+            }
+        }
+
+        // Propagate HealthDataException / CancellationException instead of silently reporting SUCCESS (0/0)
+        aggregateAllPages { token ->
+            DataType.ActivitySummaryType.TOTAL_ACTIVE_CALORIES_BURNED.requestBuilder
+                .setLocalTimeFilterWithGroup(filter, group)
+                .setOrdering(Ordering.ASC)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+        }.forEach { agg ->
             val v = agg.value?.toDouble() ?: return@forEach
-            if (v > 0.0) {
-                val eTime = agg.endTime.takeIf { it.isAfter(agg.startTime) }
-                    ?: agg.startTime.plusSeconds(86400)
-                activeCalByWindow[agg.startTime to eTime] = v
-            }
+            recordDayMetric(agg, v) { activeCaloriesKcal = it }
         }
 
-        runCatching {
-            aggregateAllPages { token ->
-                DataType.ActivitySummaryType.TOTAL_CALORIES_BURNED.requestBuilder
-                    .setLocalTimeFilterWithGroup(filter, group)
-                    .setOrdering(Ordering.ASC)
-                    .apply { if (token != null) setPageToken(token) }
-                    .build()
-            }
-        }.getOrNull()?.forEach { agg ->
+        aggregateAllPages { token ->
+            DataType.ActivitySummaryType.TOTAL_CALORIES_BURNED.requestBuilder
+                .setLocalTimeFilterWithGroup(filter, group)
+                .setOrdering(Ordering.ASC)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+        }.forEach { agg ->
             val v = agg.value?.toDouble() ?: return@forEach
-            if (v > 0.0) {
-                val eTime = agg.endTime.takeIf { it.isAfter(agg.startTime) }
-                    ?: agg.startTime.plusSeconds(86400)
-                totalCalByWindow[agg.startTime to eTime] = v
-            }
+            recordDayMetric(agg, v) { totalCaloriesKcal = it }
         }
 
-        runCatching {
-            aggregateAllPages { token ->
-                DataType.ActivitySummaryType.TOTAL_DISTANCE.requestBuilder
-                    .setLocalTimeFilterWithGroup(filter, group)
-                    .setOrdering(Ordering.ASC)
-                    .apply { if (token != null) setPageToken(token) }
-                    .build()
-            }
-        }.getOrNull()?.forEach { agg ->
+        aggregateAllPages { token ->
+            DataType.ActivitySummaryType.TOTAL_DISTANCE.requestBuilder
+                .setLocalTimeFilterWithGroup(filter, group)
+                .setOrdering(Ordering.ASC)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+        }.forEach { agg ->
             val v = agg.value?.toDouble() ?: return@forEach
-            if (v > 0.0) {
-                val eTime = agg.endTime.takeIf { it.isAfter(agg.startTime) }
-                    ?: agg.startTime.plusSeconds(86400)
-                distByWindow[agg.startTime to eTime] = v
+            recordDayMetric(agg, v) { distanceMeters = it }
+        }
+
+        return byDate.entries
+            .sortedBy { it.key }
+            .mapNotNull { (date, accum) ->
+                if (accum.endTime.toEpochMilli() <= accum.startTime.toEpochMilli()) return@mapNotNull null
+                BridgeActivitySummary(
+                    id = "act_1d_$date",
+                    startTime = accum.startTime,
+                    endTime = accum.endTime,
+                    zoneOffset = offsetFor(accum.startTime),
+                    activeCaloriesKcal = accum.activeCaloriesKcal,
+                    totalCaloriesKcal = accum.totalCaloriesKcal,
+                    distanceMeters = accum.distanceMeters
+                )
             }
-        }
-
-        val allWindows = (activeCalByWindow.keys + totalCalByWindow.keys + distByWindow.keys)
-            .sortedBy { it.first }
-
-        return allWindows.map { window ->
-            val (sTime, eTime) = window
-            BridgeActivitySummary(
-                id = "act_${sTime.toEpochMilli()}_${eTime.toEpochMilli()}",
-                startTime = sTime,
-                endTime = eTime,
-                zoneOffset = offsetFor(sTime),
-                activeCaloriesKcal = activeCalByWindow[window],
-                totalCaloriesKcal = totalCalByWindow[window],
-                distanceMeters = distByWindow[window]
-            )
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -368,41 +425,43 @@ class SamsungHealthReader(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Blood Oxygen (Standalone + Sleep-associated)
+    // 5. Blood Oxygen (Standalone + Sleep-associated, batched + downsampled)
     // -------------------------------------------------------------------------
     suspend fun readBloodOxygen(
         start: LocalDateTime,
         end: LocalDateTime,
-        sleepParentUids: Set<String>
+        sleepParentUids: Set<String>,
+        onWarning: (String) -> Unit = {}
     ): List<BridgeBloodOxygen> {
         val byKey = LinkedHashMap<String, BridgeBloodOxygen>()
         val filter = LocalTimeFilter.of(start, end)
 
-        // 5a. Standalone Blood Oxygen records
-        runCatching {
-            readAllPages { token ->
-                DataTypes.BLOOD_OXYGEN.readDataRequestBuilder
-                    .setLocalTimeFilter(filter)
-                    .setOrdering(Ordering.ASC)
-                    .apply { if (token != null) setPageToken(token) }
-                    .build()
-            }
-        }.getOrNull()?.forEach { dp ->
+        // 5a. Standalone Blood Oxygen records (propagate SDK/permission errors)
+        readAllPages { token ->
+            DataTypes.BLOOD_OXYGEN.readDataRequestBuilder
+                .setLocalTimeFilter(filter)
+                .setOrdering(Ordering.ASC)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+        }.forEach { dp ->
             extractBloodOxygenPoints(dp).forEach { item -> byKey[item.id] = item }
         }
 
-        // 5b. Sleep-associated Blood Oxygen records (continuous overnight SpO2)
-        sleepParentUids.forEach { sleepUid ->
-            runCatching {
-                val assocReq = DataTypes.SLEEP.associatedReadRequestBuilder
-                    .setIdFilter(IdFilter.fromDataUid(sleepUid))
-                    .addAssociatedDataType(DataType.SleepType.Associates.BLOOD_OXYGEN)
-                    .build()
-                store.readAssociatedData(assocReq).dataList
-            }.getOrNull()?.forEach { assoc ->
-                assoc.getDataPointOf(DataTypes.BLOOD_OXYGEN)?.forEach { dp ->
-                    extractBloodOxygenPoints(dp).forEach { item -> byKey[item.id] = item }
+        // 5b. Sleep-associated Blood Oxygen records (continuous overnight SpO2, batched by 50 UIDs)
+        if (sleepParentUids.isNotEmpty()) {
+            try {
+                sleepParentUids.chunked(50).forEach { uidBatch ->
+                    readAllAssociatedPages(uidBatch, DataType.SleepType.Associates.BLOOD_OXYGEN)
+                        .forEach { assoc ->
+                            assoc.getDataPointOf(DataTypes.BLOOD_OXYGEN)?.forEach { dp ->
+                                extractBloodOxygenPoints(dp).forEach { item -> byKey[item.id] = item }
+                            }
+                        }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onWarning("读取睡眠关联血氧失败，仅同步独立血氧记录: ${t.message ?: t::class.java.simpleName}")
             }
         }
 
@@ -415,25 +474,52 @@ class SamsungHealthReader(private val context: Context) {
 
         val series = dp.getValue(DataType.BloodOxygenType.SERIES_DATA)
         if (!series.isNullOrEmpty()) {
-            series.forEachIndexed { idx, entry ->
+            val validEntries = series.mapNotNull { entry ->
                 val pct = entry.oxygenSaturation.toDouble()
-                val ts = entry.startTime
-                if (pct in 50.0..100.0) {
-                    out.add(
-                        BridgeBloodOxygen(
-                            id = "spo2_${dp.uid}_${ts.toEpochMilli()}_$idx",
-                            time = ts,
-                            zoneOffset = offset,
-                            percentage = pct
-                        )
-                    )
+                if (pct.isFinite() && pct in 50.0..100.0) {
+                    entry.startTime to pct
+                } else {
+                    null
                 }
+            }
+            if (validEntries.size > 60) {
+                // Downsample dense continuous overnight 1 Hz SpO2 series into 1-minute averages
+                // to avoid hitting Android 16 Health Connect write rate limits.
+                val byMinute = validEntries.groupBy { (ts, _) -> ts.epochSecond / 60L }
+                byMinute.entries.sortedBy { it.key }.forEach { (minuteEpoch, entries) ->
+                    val minTs = entries.minOf { it.first }
+                    val avgPct = (entries.map { it.second }.average() * 10.0).roundToInt() / 10.0
+                    if (avgPct.isFinite() && avgPct in 50.0..100.0) {
+                        out.add(
+                            BridgeBloodOxygen(
+                                id = "spo2_${dp.uid}_m_$minuteEpoch",
+                                time = minTs,
+                                zoneOffset = offset,
+                                percentage = avgPct
+                            )
+                        )
+                    }
+                }
+            } else {
+                validEntries
+                    .sortedBy { it.first }
+                    .distinctBy { it.first.toEpochMilli() }
+                    .forEach { (ts, pct) ->
+                        out.add(
+                            BridgeBloodOxygen(
+                                id = "spo2_${dp.uid}_${ts.toEpochMilli()}",
+                                time = ts,
+                                zoneOffset = offset,
+                                percentage = pct
+                            )
+                        )
+                    }
             }
         }
 
         if (out.isEmpty()) {
             val pct = dp.getValue(DataType.BloodOxygenType.OXYGEN_SATURATION)?.toDouble()
-            if (pct != null && pct in 50.0..100.0) {
+            if (pct != null && pct.isFinite() && pct in 50.0..100.0) {
                 out.add(
                     BridgeBloodOxygen(
                         id = "spo2_${dp.uid}",
@@ -448,41 +534,43 @@ class SamsungHealthReader(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Skin Temperature (Standalone + Sleep-associated)
+    // 6. Skin Temperature (Standalone + Sleep-associated, batched)
     // -------------------------------------------------------------------------
     suspend fun readSkinTemperature(
         start: LocalDateTime,
         end: LocalDateTime,
-        sleepParentUids: Set<String>
+        sleepParentUids: Set<String>,
+        onWarning: (String) -> Unit = {}
     ): List<BridgeSkinTempWindow> {
         val byId = LinkedHashMap<String, BridgeSkinTempWindow>()
         val filter = LocalTimeFilter.of(start, end)
 
-        // 6a. Standalone Skin Temperature records
-        runCatching {
-            readAllPages { token ->
-                DataTypes.SKIN_TEMPERATURE.readDataRequestBuilder
-                    .setLocalTimeFilter(filter)
-                    .setOrdering(Ordering.ASC)
-                    .apply { if (token != null) setPageToken(token) }
-                    .build()
-            }
-        }.getOrNull()?.forEach { dp ->
+        // 6a. Standalone Skin Temperature records (propagate SDK/permission errors)
+        readAllPages { token ->
+            DataTypes.SKIN_TEMPERATURE.readDataRequestBuilder
+                .setLocalTimeFilter(filter)
+                .setOrdering(Ordering.ASC)
+                .apply { if (token != null) setPageToken(token) }
+                .build()
+        }.forEach { dp ->
             extractSkinTempWindow(dp)?.let { byId[it.id] = it }
         }
 
         // 6b. Sleep-associated Skin Temperature records (Galaxy Watch / Ring overnight skin temp)
-        sleepParentUids.forEach { sleepUid ->
-            runCatching {
-                val assocReq = DataTypes.SLEEP.associatedReadRequestBuilder
-                    .setIdFilter(IdFilter.fromDataUid(sleepUid))
-                    .addAssociatedDataType(DataType.SleepType.Associates.SKIN_TEMPERATURE)
-                    .build()
-                store.readAssociatedData(assocReq).dataList
-            }.getOrNull()?.forEach { assoc ->
-                assoc.getDataPointOf(DataTypes.SKIN_TEMPERATURE)?.forEach { dp ->
-                    extractSkinTempWindow(dp)?.let { byId[it.id] = it }
+        if (sleepParentUids.isNotEmpty()) {
+            try {
+                sleepParentUids.chunked(50).forEach { uidBatch ->
+                    readAllAssociatedPages(uidBatch, DataType.SleepType.Associates.SKIN_TEMPERATURE)
+                        .forEach { assoc ->
+                            assoc.getDataPointOf(DataTypes.SKIN_TEMPERATURE)?.forEach { dp ->
+                                extractSkinTempWindow(dp)?.let { byId[it.id] = it }
+                            }
+                        }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onWarning("读取睡眠关联皮肤温度失败，仅同步独立皮肤温度记录: ${t.message ?: t::class.java.simpleName}")
             }
         }
 
@@ -497,7 +585,7 @@ class SamsungHealthReader(private val context: Context) {
         if (!series.isNullOrEmpty()) {
             series.forEach { entry ->
                 val temp = entry.skinTemperature.toDouble()
-                if (temp in 15.0..45.0) {
+                if (temp.isFinite() && temp in 15.0..45.0) {
                     samples.add(BridgeSkinTempSample(time = entry.startTime, tempCelsius = temp))
                 }
             }
@@ -505,17 +593,18 @@ class SamsungHealthReader(private val context: Context) {
 
         if (samples.isEmpty()) {
             val scalar = dp.getValue(DataType.SkinTemperatureType.SKIN_TEMPERATURE)?.toDouble()
-            if (scalar != null && scalar in 15.0..45.0) {
+            if (scalar != null && scalar.isFinite() && scalar in 15.0..45.0) {
                 samples.add(BridgeSkinTempSample(time = dp.startTime, tempCelsius = scalar))
             }
         }
 
         if (samples.isEmpty()) return null
 
-        val sorted = samples.sortedBy { it.time }
+        val sorted = samples.sortedBy { it.time }.distinctBy { it.time.toEpochMilli() }
         val recStart = minOf(dp.startTime, sorted.first().time)
-        val rawEnd = maxOf(dp.endTime ?: dp.startTime, sorted.last().time)
-        val recEnd = if (rawEnd.isAfter(recStart)) rawEnd else recStart.plusSeconds(60)
+        // Strictly greater than last sample so HC SkinTemperatureRecord [startTime, endTime) succeeds.
+        val rawEnd = maxOf(dp.endTime ?: dp.startTime, sorted.last().time.plusSeconds(1L))
+        val recEnd = if (rawEnd.isAfter(recStart)) rawEnd else recStart.plusSeconds(60L)
 
         return BridgeSkinTempWindow(
             id = "skintemp_${dp.uid}",
@@ -545,7 +634,7 @@ class SamsungHealthReader(private val context: Context) {
         return points.mapNotNull { dp ->
             val temp = dp.getValue(DataType.BodyTemperatureType.BODY_TEMPERATURE)?.toDouble()
                 ?: return@mapNotNull null
-            if (temp !in 30.0..45.0) return@mapNotNull null
+            if (!temp.isFinite() || temp !in 30.0..45.0) return@mapNotNull null
             BridgeBodyTemperature(
                 id = "bodytemp_${dp.uid}",
                 time = dp.startTime,
@@ -573,21 +662,21 @@ class SamsungHealthReader(private val context: Context) {
 
         return points.mapNotNull { dp ->
             val weight = dp.getValue(DataType.BodyCompositionType.WEIGHT)?.toDouble()
-                ?.takeIf { it in 1.0..500.0 }
+                ?.takeIf { it.isFinite() && it in 1.0..500.0 }
             val height = dp.getValue(DataType.BodyCompositionType.HEIGHT)?.toDouble()
-                ?.takeIf { it in 30.0..280.0 }
+                ?.takeIf { it.isFinite() && it in 30.0..280.0 }
             val bodyFat = dp.getValue(DataType.BodyCompositionType.BODY_FAT)?.toDouble()
-                ?.takeIf { it in 0.1..99.0 }
+                ?.takeIf { it.isFinite() && it in 0.1..99.0 }
             val fatFreeMass = dp.getValue(DataType.BodyCompositionType.FAT_FREE_MASS)?.toDouble()
-                ?.takeIf { it in 1.0..300.0 }
+                ?.takeIf { it.isFinite() && it in 1.0..300.0 }
             val skeletalMuscleMass =
                 dp.getValue(DataType.BodyCompositionType.SKELETAL_MUSCLE_MASS)?.toDouble()
-                    ?.takeIf { it in 1.0..250.0 }
+                    ?.takeIf { it.isFinite() && it in 1.0..250.0 }
             val totalBodyWater =
                 dp.getValue(DataType.BodyCompositionType.TOTAL_BODY_WATER)?.toDouble()
-                    ?.takeIf { it in 1.0..200.0 }
+                    ?.takeIf { it.isFinite() && it in 1.0..200.0 }
             val bmr = dp.getValue(DataType.BodyCompositionType.BASAL_METABOLIC_RATE)?.toDouble()
-                ?.takeIf { it in 200.0..10000.0 }
+                ?.takeIf { it.isFinite() && it in 200.0..10_000.0 }
 
             if (weight == null && height == null && bodyFat == null &&
                 fatFreeMass == null && skeletalMuscleMass == null &&
@@ -632,7 +721,9 @@ class SamsungHealthReader(private val context: Context) {
                 ?: return@mapNotNull null
             val dia = dp.getValue(DataType.BloodPressureType.DIASTOLIC)?.toDouble()
                 ?: return@mapNotNull null
-            if (sys !in 30.0..300.0 || dia !in 20.0..200.0) return@mapNotNull null
+            if (!sys.isFinite() || !dia.isFinite() || sys !in 30.0..300.0 || dia !in 20.0..200.0) {
+                return@mapNotNull null
+            }
             val pulse = dp.getValue(DataType.BloodPressureType.PULSE_RATE)
             BridgeBloodPressure(
                 id = "bp_${dp.uid}",
@@ -661,7 +752,7 @@ class SamsungHealthReader(private val context: Context) {
                 .build()
         }
 
-        val out = mutableListOf<BridgeBloodGlucose>()
+        val byId = LinkedHashMap<String, BridgeBloodGlucose>()
         points.forEach { dp ->
             val offset = dp.zoneOffset ?: offsetFor(dp.startTime)
             val mealStatus = dp.getValue(DataType.BloodGlucoseType.MEAL_STATUS)?.name
@@ -670,41 +761,39 @@ class SamsungHealthReader(private val context: Context) {
             val series = dp.getValue(DataType.BloodGlucoseType.SERIES_DATA)
 
             if (!series.isNullOrEmpty()) {
-                series.forEachIndexed { idx, entry ->
-                    val level = entry.glucose.toDouble()
-                    val ts = entry.timestamp
-                    if (level in 0.5..50.0) {
-                        out.add(
-                            BridgeBloodGlucose(
-                                id = "bg_${dp.uid}_${ts.toEpochMilli()}_$idx",
-                                time = ts,
-                                zoneOffset = offset,
-                                levelMmolPerL = level,
-                                mealStatusName = mealStatus,
-                                measurementTypeName = measType,
-                                sampleSourceName = sampleSource
-                            )
-                        )
-                    }
-                }
-            } else {
-                val level = dp.getValue(DataType.BloodGlucoseType.GLUCOSE_LEVEL)?.toDouble()
-                if (level != null && level in 0.5..50.0) {
-                    out.add(
-                        BridgeBloodGlucose(
-                            id = "bg_${dp.uid}",
-                            time = dp.startTime,
+                series
+                    .filter { it.glucose.toDouble().isFinite() && it.glucose.toDouble() in 0.5..50.0 }
+                    .distinctBy { it.timestamp.toEpochMilli() }
+                    .forEach { entry ->
+                        val ts = entry.timestamp
+                        val id = "bg_${dp.uid}_${ts.toEpochMilli()}"
+                        byId[id] = BridgeBloodGlucose(
+                            id = id,
+                            time = ts,
                             zoneOffset = offset,
-                            levelMmolPerL = level,
+                            levelMmolPerL = entry.glucose.toDouble(),
                             mealStatusName = mealStatus,
                             measurementTypeName = measType,
                             sampleSourceName = sampleSource
                         )
+                    }
+            } else {
+                val level = dp.getValue(DataType.BloodGlucoseType.GLUCOSE_LEVEL)?.toDouble()
+                if (level != null && level.isFinite() && level in 0.5..50.0) {
+                    val id = "bg_${dp.uid}"
+                    byId[id] = BridgeBloodGlucose(
+                        id = id,
+                        time = dp.startTime,
+                        zoneOffset = offset,
+                        levelMmolPerL = level,
+                        mealStatusName = mealStatus,
+                        measurementTypeName = measType,
+                        sampleSourceName = sampleSource
                     )
                 }
             }
         }
-        return out
+        return byId.values.sortedBy { it.time }
     }
 
     // -------------------------------------------------------------------------
@@ -726,9 +815,9 @@ class SamsungHealthReader(private val context: Context) {
         return points.mapNotNull { dp ->
             val floors = dp.getValue(DataType.FloorsClimbedType.FLOOR)?.toDouble()
                 ?: return@mapNotNull null
-            if (floors <= 0.0) return@mapNotNull null
+            if (!floors.isFinite() || floors !in 0.001..1_000_000.0) return@mapNotNull null
             val eTime = dp.endTime?.takeIf { it.isAfter(dp.startTime) }
-                ?: dp.startTime.plusSeconds(60)
+                ?: dp.startTime.plusSeconds(60L)
             BridgeFloorsClimbed(
                 id = "floors_${dp.uid}",
                 startTime = dp.startTime,
@@ -770,24 +859,26 @@ class SamsungHealthReader(private val context: Context) {
 
                     val exTypeName = session.exerciseType?.name ?: parentType
                     val customTitle = session.customTitle ?: parentTitle
-                    val calories = session.calories.toDouble().takeIf { it > 0.0 }
-                    val distance = session.distance?.toDouble()?.takeIf { it > 0.0 }
-                    val vo2Max = session.vo2Max?.toDouble()?.takeIf { it in 5.0..100.0 }
-                    val altGain = session.altitudeGain?.toDouble()?.takeIf { it > 0.0 }
+                    val calories = session.calories.toDouble().takeIf { it.isFinite() && it in 0.001..1_000_000.0 }
+                    val distance = session.distance?.toDouble()?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }
+                    val vo2Max = session.vo2Max?.toDouble()?.takeIf { it.isFinite() && it in 5.0..100.0 }
+                    val altGain = session.altitudeGain?.toDouble()?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }
 
                     val route = session.route.orEmpty().mapNotNull { loc ->
                         val lat = loc.latitude.toDouble()
                         val lon = loc.longitude.toDouble()
+                        if (!lat.isFinite() || !lon.isFinite()) return@mapNotNull null
                         if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return@mapNotNull null
-                        if (loc.timestamp.isBefore(sStart) || loc.timestamp.isAfter(sEnd)) {
+                        // Allow stop points up to sEnd + 1s so mapper can shift them safely inside [sStart, sEnd).
+                        if (loc.timestamp.isBefore(sStart) || loc.timestamp.isAfter(sEnd.plusSeconds(1L))) {
                             return@mapNotNull null
                         }
                         BridgeExerciseLocation(
                             timestamp = loc.timestamp,
                             latitude = lat,
                             longitude = lon,
-                            altitudeMeters = loc.altitude?.toDouble(),
-                            accuracyMeters = loc.accuracy?.toDouble()?.takeIf { it >= 0.0 }
+                            altitudeMeters = loc.altitude?.toDouble()?.takeIf { it.isFinite() },
+                            accuracyMeters = loc.accuracy?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
                         )
                     }.sortedBy { it.timestamp }
 
@@ -796,10 +887,10 @@ class SamsungHealthReader(private val context: Context) {
                     session.log.orEmpty().forEach { logEntry ->
                         val ts = logEntry.timestamp
                         if (!ts.isBefore(sStart) && !ts.isAfter(sEnd)) {
-                            logEntry.speed?.toDouble()?.takeIf { it in 0.0..100.0 }?.let { mps ->
+                            logEntry.speed?.toDouble()?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { mps ->
                                 speedSamples.add(BridgeSpeedSample(ts, mps))
                             }
-                            logEntry.power?.toDouble()?.takeIf { it in 0.0..5000.0 }?.let { watts ->
+                            logEntry.power?.toDouble()?.takeIf { it.isFinite() && it in 0.0..5000.0 }?.let { watts ->
                                 powerSamples.add(BridgePowerSample(ts, watts))
                             }
                         }
@@ -861,9 +952,9 @@ class SamsungHealthReader(private val context: Context) {
         return points.mapNotNull { dp ->
             val amountMl = dp.getValue(DataType.WaterIntakeType.AMOUNT)?.toDouble()
                 ?: return@mapNotNull null
-            if (amountMl <= 0.0) return@mapNotNull null
+            if (!amountMl.isFinite() || amountMl !in 0.1..100_000.0) return@mapNotNull null
             val eTime = dp.endTime?.takeIf { it.isAfter(dp.startTime) }
-                ?: dp.startTime.plusSeconds(1)
+                ?: dp.startTime.plusSeconds(1L)
             BridgeWaterIntake(
                 id = "water_${dp.uid}",
                 startTime = dp.startTime,
@@ -892,21 +983,34 @@ class SamsungHealthReader(private val context: Context) {
 
         return points.mapNotNull { dp ->
             val eTime = dp.endTime?.takeIf { it.isAfter(dp.startTime) }
-                ?: dp.startTime.plusSeconds(1)
+                ?: dp.startTime.plusSeconds(1L)
 
-            val calories = dp.getValue(DataType.NutritionType.CALORIES)?.toDouble()?.takeIf { it >= 0.0 }
-            val protein = dp.getValue(DataType.NutritionType.PROTEIN)?.toDouble()?.takeIf { it >= 0.0 }
-            val carbs = dp.getValue(DataType.NutritionType.CARBOHYDRATE)?.toDouble()?.takeIf { it >= 0.0 }
-            val totalFat = dp.getValue(DataType.NutritionType.TOTAL_FAT)?.toDouble()?.takeIf { it >= 0.0 }
-            val satFat = dp.getValue(DataType.NutritionType.SATURATED_FAT)?.toDouble()?.takeIf { it >= 0.0 }
-            val transFat = dp.getValue(DataType.NutritionType.TRANS_FAT)?.toDouble()?.takeIf { it >= 0.0 }
-            val polyFat = dp.getValue(DataType.NutritionType.POLYSATURATED_FAT)?.toDouble()?.takeIf { it >= 0.0 }
-            val monoFat = dp.getValue(DataType.NutritionType.MONOSATURATED_FAT)?.toDouble()?.takeIf { it >= 0.0 }
-            val fiber = dp.getValue(DataType.NutritionType.DIETARY_FIBER)?.toDouble()?.takeIf { it >= 0.0 }
-            val sugar = dp.getValue(DataType.NutritionType.SUGAR)?.toDouble()?.takeIf { it >= 0.0 }
-            val cholesterol = dp.getValue(DataType.NutritionType.CHOLESTEROL)?.toDouble()?.takeIf { it >= 0.0 }
-            val sodium = dp.getValue(DataType.NutritionType.SODIUM)?.toDouble()?.takeIf { it >= 0.0 }
-            val potassium = dp.getValue(DataType.NutritionType.POTASSIUM)?.toDouble()?.takeIf { it >= 0.0 }
+            val calories = dp.getValue(DataType.NutritionType.CALORIES)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val protein = dp.getValue(DataType.NutritionType.PROTEIN)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val carbs = dp.getValue(DataType.NutritionType.CARBOHYDRATE)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val totalFat = dp.getValue(DataType.NutritionType.TOTAL_FAT)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val satFat = dp.getValue(DataType.NutritionType.SATURATED_FAT)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val transFat = dp.getValue(DataType.NutritionType.TRANS_FAT)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val polyFat = dp.getValue(DataType.NutritionType.POLYSATURATED_FAT)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val monoFat = dp.getValue(DataType.NutritionType.MONOSATURATED_FAT)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val fiber = dp.getValue(DataType.NutritionType.DIETARY_FIBER)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val sugar = dp.getValue(DataType.NutritionType.SUGAR)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val cholesterol = dp.getValue(DataType.NutritionType.CHOLESTEROL)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val sodium = dp.getValue(DataType.NutritionType.SODIUM)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
+            val potassium = dp.getValue(DataType.NutritionType.POTASSIUM)?.toDouble()
+                ?.takeIf { it.isFinite() && it in 0.0..100_000.0 }
 
             BridgeNutrition(
                 id = "nutr_${dp.uid}",

@@ -10,9 +10,11 @@ import com.shbridge.app.samsung.SamsungHealthReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
+import java.time.Duration
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.time.ZonedDateTime
 import kotlin.math.roundToLong
 
 /**
@@ -31,35 +33,79 @@ class BridgeSyncManager(
         onMetricUpdate: (MetricSyncResult) -> Unit,
         onLog: (LogLevel, String) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val now = LocalDateTime.now()
+        // Atomic wall-clock & UTC snapshot prevents midnight rollover mismatches.
+        val nowZoned = ZonedDateTime.now()
+        val nowLocal = nowZoned.toLocalDateTime()
+        val todayLocal = nowZoned.toLocalDate()
+        val nowInstant = nowZoned.toInstant()
+        val syncVersion = nowInstant.toEpochMilli().coerceAtLeast(2L)
         val start = if (rangeDays <= 1L) {
-            LocalDate.now().atStartOfDay()
+            todayLocal.atStartOfDay()
         } else {
-            LocalDate.now().minusDays(rangeDays - 1L).atStartOfDay()
+            todayLocal.minusDays(rangeDays - 1L).atStartOfDay()
         }
+        val startInstant = start.atZone(nowZoned.zone).toInstant()
 
-        onLog(LogLevel.INFO, "开始同步：时间范围 $start → $now，已选 ${selectedCategories.size} 类指标")
+        onLog(LogLevel.INFO, "开始同步：时间范围 $start → $nowLocal，已选 ${selectedCategories.size} 类指标")
 
-        val grantedHc = runCatching { hcWriter.getGrantedPermissions() }.getOrElse {
-            onLog(LogLevel.ERROR, "无法获取 Health Connect 权限状态: ${it.message}")
+        val grantedHc = try {
+            hcWriter.getGrantedPermissions()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            onLog(LogLevel.ERROR, "无法获取 Health Connect 权限状态: ${t.message ?: t::class.java.simpleName}")
             emptySet()
         }
 
         // Shared intermediate caches to avoid reading Sleep or Heart Rate twice
         var cachedSleepSessions: List<BridgeSleepSession>? = null
         var cachedHeartRates: List<BridgeHeartRateRecord>? = null
+        var cachedHeartRateStart: LocalDateTime? = null
+
+        // Track whether ACTIVITY_SUMMARY already synced daily calories/distance to prevent double-counting in EXERCISE
+        var activitySummarySyncedCal = false
+        var activitySummarySyncedDist = false
 
         suspend fun loadSleepOnce(): List<BridgeSleepSession> {
             cachedSleepSessions?.let { return it }
-            return samsungReader.readSleep(start, now).also { cachedSleepSessions = it }
+            // Look back 14 hours before start so overnight sleep starting yesterday evening is included on "今天".
+            return samsungReader.readSleep(start.minusHours(14L), nowLocal)
+                .filter { !it.endTime.isBefore(startInstant) }
+                .also { cachedSleepSessions = it }
         }
 
-        suspend fun loadHeartRateOnce(): List<BridgeHeartRateRecord> {
-            cachedHeartRates?.let { return it }
-            return samsungReader.readHeartRate(start, now).also { cachedHeartRates = it }
+        suspend fun loadHeartRateOnce(forSleeps: List<BridgeSleepSession>? = null): List<BridgeHeartRateRecord> {
+            val earliestSleepLocal = forSleeps?.minOfOrNull {
+                LocalDateTime.ofInstant(it.startTime, nowZoned.zone)
+            }
+            val neededStart = if (earliestSleepLocal != null && earliestSleepLocal.isBefore(start)) {
+                earliestSleepLocal
+            } else {
+                start
+            }
+            val existing = cachedHeartRates
+            val existingStart = cachedHeartRateStart
+            if (existing != null && existingStart != null && !neededStart.isBefore(existingStart)) {
+                return existing
+            }
+            return samsungReader.readHeartRate(neededStart, nowLocal).also {
+                cachedHeartRates = it
+                cachedHeartRateStart = neededStart
+            }
         }
 
-        // Process in deterministic display order, ensuring SLEEP & HEART_RATE populate caches naturally
+        suspend fun tryLoadSleepUids(label: String): Set<String> {
+            return try {
+                loadSleepOnce().map { it.parentUid }.toSet()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onLog(LogLevel.WARN, "[$label] 未能读取睡眠关联会话，将仅同步独立记录: ${formatError(t)}")
+                emptySet()
+            }
+        }
+
+        // Process in deterministic display order, ensuring ACTIVITY_SUMMARY, SLEEP & HEART_RATE run before dependents
         val ordered = MetricCategory.entries.filter { it in selectedCategories }
 
         for (category in ordered) {
@@ -75,10 +121,21 @@ class BridgeSyncManager(
                 val result = syncSingleCategory(
                     category = category,
                     start = start,
-                    end = now,
+                    end = nowLocal,
+                    startInstant = startInstant,
+                    nowInstant = nowInstant,
+                    syncVersion = syncVersion,
+                    zone = nowZoned.zone,
                     grantedHc = grantedHc,
+                    activitySummarySyncedCal = activitySummarySyncedCal,
+                    activitySummarySyncedDist = activitySummarySyncedDist,
+                    onActivitySummaryCoverage = { coversCal, coversDist ->
+                        activitySummarySyncedCal = coversCal
+                        activitySummarySyncedDist = coversDist
+                    },
                     loadSleepOnce = ::loadSleepOnce,
                     loadHeartRateOnce = ::loadHeartRateOnce,
+                    tryLoadSleepUids = ::tryLoadSleepUids,
                     onLog = onLog
                 )
                 onMetricUpdate(result)
@@ -104,23 +161,38 @@ class BridgeSyncManager(
         category: MetricCategory,
         start: LocalDateTime,
         end: LocalDateTime,
+        startInstant: Instant,
+        nowInstant: Instant,
+        syncVersion: Long,
+        zone: ZoneId,
         grantedHc: Set<String>,
+        activitySummarySyncedCal: Boolean,
+        activitySummarySyncedDist: Boolean,
+        onActivitySummaryCoverage: (Boolean, Boolean) -> Unit,
         loadSleepOnce: suspend () -> List<BridgeSleepSession>,
-        loadHeartRateOnce: suspend () -> List<BridgeHeartRateRecord>,
+        loadHeartRateOnce: suspend (List<BridgeSleepSession>?) -> List<BridgeHeartRateRecord>,
+        tryLoadSleepUids: suspend (String) -> Set<String>,
         onLog: (LogLevel, String) -> Unit
     ): MetricSyncResult {
         fun hasHcPerm(recordClass: kotlin.reflect.KClass<out Record>): Boolean {
             return HealthPermission.getWritePermission(recordClass) in grantedHc
         }
 
+        val warnLog: (String) -> Unit = { onLog(LogLevel.WARN, it) }
+
         when (category) {
             MetricCategory.STEPS -> {
                 if (!hasHcPerm(StepsRecord::class)) {
                     return skipped(category, "缺少 Health Connect 步数写入权限")
                 }
-                val raw = samsungReader.readHourlySteps(start, end)
-                val mapped = HealthConnectMapper.mapSteps(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val raw = samsungReader.readHourlySteps(start, end, maxInstant = nowInstant)
+                val mapped = HealthConnectMapper.mapSteps(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[步数] 读取 ${raw.size} 小时桶，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -132,13 +204,24 @@ class BridgeSyncManager(
                 if (!canActiveCal && !canTotalCal && !canDist) {
                     return skipped(category, "缺少活动卡路里/总卡路里/距离写入权限")
                 }
-                val raw = samsungReader.readDailyActivitySummary(start, end)
-                val mapped = HealthConnectMapper.mapActivitySummary(raw).filter { rec ->
+                val raw = samsungReader.readDailyActivitySummary(start, end, maxInstant = nowInstant)
+                val mapped = HealthConnectMapper.mapActivitySummary(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                ).filter { rec ->
                     (rec is ActiveCaloriesBurnedRecord && canActiveCal) ||
                         (rec is TotalCaloriesBurnedRecord && canTotalCal) ||
                         (rec is DistanceRecord && canDist)
                 }
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
+                val hasCal = raw.any { (it.activeCaloriesKcal ?: 0.0) > 0.0 || (it.totalCaloriesKcal ?: 0.0) > 0.0 }
+                val hasDist = raw.any { (it.distanceMeters ?: 0.0) > 0.0 }
+                onActivitySummaryCoverage(
+                    (canActiveCal || canTotalCal) && hasCal && written > 0,
+                    canDist && hasDist && written > 0
+                )
                 onLog(LogLevel.SUCCESS, "[活动汇总] 读取 ${raw.size} 天，写入 $written 条记录")
                 return success(category, raw.size, written)
             }
@@ -147,10 +230,15 @@ class BridgeSyncManager(
                 if (!hasHcPerm(HeartRateRecord::class)) {
                     return skipped(category, "缺少 Health Connect 心率写入权限")
                 }
-                val raw = loadHeartRateOnce()
-                val mapped = HealthConnectMapper.mapHeartRate(raw)
+                val raw = loadHeartRateOnce(null).filter { !it.endTime.isBefore(startInstant) }
+                val mapped = HealthConnectMapper.mapHeartRate(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
                 val totalSamples = raw.sumOf { it.samples.size }
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[心率] 读取 ${raw.size} 段（$totalSamples 采样点），写入 $written 条")
                 return success(category, totalSamples, written)
             }
@@ -159,11 +247,23 @@ class BridgeSyncManager(
                 if (!hasHcPerm(RestingHeartRateRecord::class)) {
                     return skipped(category, "缺少 Health Connect 静息心率写入权限")
                 }
-                val sleeps = runCatching { loadSleepOnce() }.getOrDefault(emptyList())
-                val hrs = loadHeartRateOnce()
-                val estimated = estimateDailyRestingHeartRate(sleeps, hrs)
-                val mapped = HealthConnectMapper.mapRestingHeartRate(estimated)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val sleeps = try {
+                    loadSleepOnce()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    onLog(LogLevel.WARN, "[静息心率推算] 未能读取睡眠会话，将按夜间 00:00–06:00 心率估算: ${formatError(t)}")
+                    emptyList()
+                }
+                val hrs = loadHeartRateOnce(sleeps)
+                val estimated = estimateDailyRestingHeartRate(sleeps, hrs, zone = zone, nowInstant = nowInstant)
+                val mapped = HealthConnectMapper.mapRestingHeartRate(
+                    items = estimated,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[静息心率推算] 推算 ${estimated.size} 天，写入 $written 条")
                 return success(category, estimated.size, written)
             }
@@ -173,8 +273,13 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 睡眠写入权限")
                 }
                 val raw = loadSleepOnce()
-                val mapped = HealthConnectMapper.mapSleep(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapSleep(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[睡眠] 读取 ${raw.size} 次睡眠，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -183,12 +288,16 @@ class BridgeSyncManager(
                 if (!hasHcPerm(OxygenSaturationRecord::class)) {
                     return skipped(category, "缺少 Health Connect 血氧写入权限")
                 }
-                val sleepUids = runCatching { loadSleepOnce().map { it.parentUid }.toSet() }
-                    .getOrDefault(emptySet())
-                val raw = samsungReader.readBloodOxygen(start, end, sleepUids)
-                val mapped = HealthConnectMapper.mapBloodOxygen(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
-                onLog(LogLevel.SUCCESS, "[血氧] 读取 ${raw.size} 条（含睡眠关联），写入 $written 条")
+                val sleepUids = tryLoadSleepUids("血氧")
+                val raw = samsungReader.readBloodOxygen(start, end, sleepUids, onWarning = warnLog)
+                val mapped = HealthConnectMapper.mapBloodOxygen(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
+                onLog(LogLevel.SUCCESS, "[血氧] 读取 ${raw.size} 条（含睡眠关联分钟聚合），写入 $written 条")
                 return success(category, raw.size, written)
             }
 
@@ -199,11 +308,15 @@ class BridgeSyncManager(
                 if (!hasHcPerm(SkinTemperatureRecord::class)) {
                     return skipped(category, "缺少 Health Connect 皮肤温度写入权限")
                 }
-                val sleepUids = runCatching { loadSleepOnce().map { it.parentUid }.toSet() }
-                    .getOrDefault(emptySet())
-                val raw = samsungReader.readSkinTemperature(start, end, sleepUids)
-                val mapped = HealthConnectMapper.mapSkinTemperature(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val sleepUids = tryLoadSleepUids("皮肤温度")
+                val raw = samsungReader.readSkinTemperature(start, end, sleepUids, onWarning = warnLog)
+                val mapped = HealthConnectMapper.mapSkinTemperature(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[皮肤温度] 读取 ${raw.size} 段（含睡眠关联），写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -213,26 +326,45 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 体温写入权限")
                 }
                 val raw = samsungReader.readBodyTemperature(start, end)
-                val mapped = HealthConnectMapper.mapBodyTemperature(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapBodyTemperature(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[体温] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
 
             MetricCategory.BODY_COMPOSITION -> {
+                val canWeight = hasHcPerm(WeightRecord::class)
+                val canHeight = hasHcPerm(HeightRecord::class)
+                val canBodyFat = hasHcPerm(BodyFatRecord::class)
+                val canLean = hasHcPerm(LeanBodyMassRecord::class)
+                val canWater = hasHcPerm(BodyWaterMassRecord::class)
+                val canBmr = hasHcPerm(BasalMetabolicRateRecord::class)
+                if (!canWeight && !canHeight && !canBodyFat && !canLean && !canWater && !canBmr) {
+                    return skipped(category, "缺少 Health Connect 身体成分写入权限")
+                }
                 val raw = samsungReader.readBodyComposition(start, end)
-                val mapped = HealthConnectMapper.mapBodyComposition(raw).filter { rec ->
+                val mapped = HealthConnectMapper.mapBodyComposition(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                ).filter { rec ->
                     when (rec) {
-                        is WeightRecord -> hasHcPerm(WeightRecord::class)
-                        is HeightRecord -> hasHcPerm(HeightRecord::class)
-                        is BodyFatRecord -> hasHcPerm(BodyFatRecord::class)
-                        is LeanBodyMassRecord -> hasHcPerm(LeanBodyMassRecord::class)
-                        is BodyWaterMassRecord -> hasHcPerm(BodyWaterMassRecord::class)
-                        is BasalMetabolicRateRecord -> hasHcPerm(BasalMetabolicRateRecord::class)
+                        is WeightRecord -> canWeight
+                        is HeightRecord -> canHeight
+                        is BodyFatRecord -> canBodyFat
+                        is LeanBodyMassRecord -> canLean
+                        is BodyWaterMassRecord -> canWater
+                        is BasalMetabolicRateRecord -> canBmr
                         else -> false
                     }
                 }
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[身体成分] 读取 ${raw.size} 次测量，拆分写入 $written 条指标")
                 return success(category, raw.size, written)
             }
@@ -242,8 +374,13 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 血压写入权限")
                 }
                 val raw = samsungReader.readBloodPressure(start, end)
-                val mapped = HealthConnectMapper.mapBloodPressure(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapBloodPressure(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[血压] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -253,8 +390,13 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 血糖写入权限")
                 }
                 val raw = samsungReader.readBloodGlucose(start, end)
-                val mapped = HealthConnectMapper.mapBloodGlucose(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapBloodGlucose(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[血糖] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -264,8 +406,13 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 爬楼写入权限")
                 }
                 val raw = samsungReader.readFloorsClimbed(start, end)
-                val mapped = HealthConnectMapper.mapFloorsClimbed(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapFloorsClimbed(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[爬楼] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -278,6 +425,8 @@ class BridgeSyncManager(
                 val canRoute = HealthPermission.PERMISSION_WRITE_EXERCISE_ROUTE in grantedHc
                 val canCal = hasHcPerm(TotalCaloriesBurnedRecord::class)
                 val canDist = hasHcPerm(DistanceRecord::class)
+                val includeCal = canCal && !activitySummarySyncedCal
+                val includeDist = canDist && !activitySummarySyncedDist
                 val canVo2 = hasHcPerm(Vo2MaxRecord::class)
                 val canElev = hasHcPerm(ElevationGainedRecord::class)
                 val canSpeed = hasHcPerm(SpeedRecord::class)
@@ -285,18 +434,26 @@ class BridgeSyncManager(
                 val mapped = HealthConnectMapper.mapExercises(
                     items = raw,
                     includeRoute = canRoute,
-                    includeCalories = canCal,
-                    includeDistance = canDist,
+                    includeCalories = includeCal,
+                    includeDistance = includeDist,
                     includeVo2Max = canVo2,
                     includeElevation = canElev,
                     includeSpeed = canSpeed,
-                    includePower = canPower
+                    includePower = canPower,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
                 )
                 val routeCount = raw.count { it.route.isNotEmpty() }
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
+                val dedupNote = if ((canCal && activitySummarySyncedCal) || (canDist && activitySummarySyncedDist)) {
+                    "（热量/距离已由日常活动汇总覆盖，自动跳过防重复）"
+                } else {
+                    ""
+                }
                 onLog(
                     LogLevel.SUCCESS,
-                    "[运动] 读取 ${raw.size} 次（含 GPS 路线 $routeCount 次），写入 $written 条记录"
+                    "[运动] 读取 ${raw.size} 次（含 GPS 路线 $routeCount 次），写入 $written 条记录$dedupNote"
                 )
                 return success(category, raw.size, written)
             }
@@ -306,8 +463,13 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 饮水写入权限")
                 }
                 val raw = samsungReader.readWaterIntake(start, end)
-                val mapped = HealthConnectMapper.mapWaterIntake(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapWaterIntake(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[饮水] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
@@ -317,80 +479,17 @@ class BridgeSyncManager(
                     return skipped(category, "缺少 Health Connect 饮食营养写入权限")
                 }
                 val raw = samsungReader.readNutrition(start, end)
-                val mapped = HealthConnectMapper.mapNutrition(raw)
-                val written = hcWriter.insertRecordsChunked(mapped) { onLog(LogLevel.WARN, it) }
+                val mapped = HealthConnectMapper.mapNutrition(
+                    items = raw,
+                    now = nowInstant,
+                    clientRecordVersion = syncVersion,
+                    onWarning = warnLog
+                )
+                val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 onLog(LogLevel.SUCCESS, "[饮食营养] 读取 ${raw.size} 条，写入 $written 条")
                 return success(category, raw.size, written)
             }
         }
-    }
-
-    /**
-     * Samsung Health Data SDK does not expose Resting Heart Rate directly.
-     * As a practical fallback for Muse, estimates daily RHR as the 10th percentile
-     * of heart rate samples recorded during each day's sleep sessions (or overnight 00:00–06:00
-     * if no sleep sessions were found).
-     */
-    private fun estimateDailyRestingHeartRate(
-        sleeps: List<BridgeSleepSession>,
-        heartRates: List<BridgeHeartRateRecord>
-    ): List<BridgeRestingHeartRate> {
-        val allSamples = heartRates.flatMap { it.samples }
-        if (allSamples.isEmpty()) return emptyList()
-
-        val zone = ZoneId.systemDefault()
-        val results = mutableListOf<BridgeRestingHeartRate>()
-
-        if (sleeps.isNotEmpty()) {
-            // Group sleep sessions by wake-up local date
-            val sleepsByDay = sleeps.groupBy { it.endTime.atZone(zone).toLocalDate() }
-            for ((date, daySleeps) in sleepsByDay) {
-                val sleepSamples = allSamples.filter { sample ->
-                    daySleeps.any { s ->
-                        !sample.time.isBefore(s.startTime) && !sample.time.isAfter(s.endTime)
-                    }
-                }.map { it.bpm }.filter { it in 30L..120L }.sorted()
-
-                if (sleepSamples.size >= 3) {
-                    val p10Idx = ((sleepSamples.size - 1) * 0.10).roundToLong().toInt()
-                        .coerceIn(0, sleepSamples.lastIndex)
-                    val rhrBpm = sleepSamples[p10Idx]
-                    val wakeInstant = daySleeps.maxOf { it.endTime }
-                    results.add(
-                        BridgeRestingHeartRate(
-                            id = "est_rhr_$date",
-                            time = wakeInstant,
-                            zoneOffset = zone.rules.getOffset(wakeInstant),
-                            bpm = rhrBpm
-                        )
-                    )
-                }
-            }
-        } else {
-            // Fallback: overnight 00:00..06:00 local samples per day
-            val overnightByDay = allSamples
-                .filter { it.time.atZone(zone).hour in 0..5 }
-                .groupBy { it.time.atZone(zone).toLocalDate() }
-
-            for ((date, daySamples) in overnightByDay) {
-                val bpms = daySamples.map { it.bpm }.filter { it in 30L..120L }.sorted()
-                if (bpms.size >= 3) {
-                    val p10Idx = ((bpms.size - 1) * 0.10).roundToLong().toInt()
-                        .coerceIn(0, bpms.lastIndex)
-                    val ts = daySamples.maxOf { it.time }
-                    results.add(
-                        BridgeRestingHeartRate(
-                            id = "est_rhr_$date",
-                            time = ts,
-                            zoneOffset = zone.rules.getOffset(ts),
-                            bpm = bpms[p10Idx]
-                        )
-                    )
-                }
-            }
-        }
-
-        return results.sortedBy { it.time }
     }
 
     private fun formatError(t: Throwable): String {
@@ -413,4 +512,81 @@ class BridgeSyncManager(
         status = MetricSyncStatus.SKIPPED,
         message = reason
     )
+
+    companion object {
+        /**
+         * Samsung Health Data SDK does not expose Resting Heart Rate directly.
+         * Estimates daily RHR as the 10th percentile of heart rate samples recorded during each
+         * day's main sleep session (>= 3h when available), falling back per day to overnight
+         * 00:00–06:00 samples when a given day has insufficient sleep HR readings.
+         */
+        internal fun estimateDailyRestingHeartRate(
+            sleeps: List<BridgeSleepSession>,
+            heartRates: List<BridgeHeartRateRecord>,
+            zone: ZoneId = ZoneId.systemDefault(),
+            nowInstant: Instant = Instant.now()
+        ): List<BridgeRestingHeartRate> {
+            val allSamples = heartRates.flatMap { it.samples }
+            if (allSamples.isEmpty()) return emptyList()
+
+            val sleepsByDay = sleeps.groupBy { it.endTime.atZone(zone).toLocalDate() }
+            val overnightByDay = allSamples
+                .filter { it.time.atZone(zone).hour in 0..5 }
+                .groupBy { it.time.atZone(zone).toLocalDate() }
+
+            val allDates = (sleepsByDay.keys + overnightByDay.keys).sorted()
+            val results = mutableListOf<BridgeRestingHeartRate>()
+
+            for (date in allDates) {
+                val daySleeps = sleepsByDay[date].orEmpty()
+                val mainSleeps = daySleeps.filter {
+                    Duration.between(it.startTime, it.endTime).toMinutes() >= 180L
+                }
+                val chosenSleeps = if (mainSleeps.isNotEmpty()) mainSleeps else daySleeps
+
+                val sleepBpms = if (chosenSleeps.isNotEmpty()) {
+                    allSamples.filter { sample ->
+                        chosenSleeps.any { s ->
+                            !sample.time.isBefore(s.startTime) && !sample.time.isAfter(s.endTime)
+                        }
+                    }.map { it.bpm }.filter { it in 30L..120L }.sorted()
+                } else {
+                    emptyList()
+                }
+
+                if (sleepBpms.size >= 3) {
+                    val p10Idx = ((sleepBpms.size - 1) * 0.10).roundToLong().toInt()
+                        .coerceIn(0, sleepBpms.lastIndex)
+                    val wakeInstant = minOf(chosenSleeps.maxOf { it.endTime }, nowInstant)
+                    results.add(
+                        BridgeRestingHeartRate(
+                            id = "est_rhr_$date",
+                            time = wakeInstant,
+                            zoneOffset = zone.rules.getOffset(wakeInstant),
+                            bpm = sleepBpms[p10Idx]
+                        )
+                    )
+                    continue
+                }
+
+                val dayOvernightSamples = overnightByDay[date].orEmpty()
+                val overnightBpms = dayOvernightSamples.map { it.bpm }.filter { it in 30L..120L }.sorted()
+                if (overnightBpms.size >= 3) {
+                    val p10Idx = ((overnightBpms.size - 1) * 0.10).roundToLong().toInt()
+                        .coerceIn(0, overnightBpms.lastIndex)
+                    val ts = minOf(dayOvernightSamples.maxOf { it.time }, nowInstant)
+                    results.add(
+                        BridgeRestingHeartRate(
+                            id = "est_rhr_$date",
+                            time = ts,
+                            zoneOffset = zone.rules.getOffset(ts),
+                            bpm = overnightBpms[p10Idx]
+                        )
+                    )
+                }
+            }
+
+            return results.sortedBy { it.time }
+        }
+    }
 }

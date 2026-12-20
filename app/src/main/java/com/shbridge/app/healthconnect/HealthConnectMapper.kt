@@ -5,130 +5,266 @@ import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.units.*
 import com.shbridge.app.model.*
+import kotlinx.coroutines.CancellationException
+import java.time.Duration
 import java.time.Instant
-import java.time.ZoneOffset
 
 /**
  * Pure mappers from internal Bridge domain models to Android Health Connect 1.1.0 Records.
- * Every record uses deterministic [Metadata.clientRecordId] + [clientRecordVersion]
- * so repeated manual syncs update/deduplicate cleanly without creating duplicates.
+ * Every record uses deterministic [Metadata.clientRecordId] + monotonic [clientRecordVersion]
+ * so repeated manual syncs update/deduplicate cleanly across Android 10-16.
+ *
+ * All [Record] constructors execute inside per-record fault isolation so a single malformed
+ * sample never aborts the entire metric category.
  */
 object HealthConnectMapper {
 
-    private const val CLIENT_RECORD_VERSION = 1L
+    private const val MAX_WARNINGS_PER_CATEGORY = 5
+    private const val MAX_CLOCK_SKEW_SECONDS = 300L
 
-    private fun meta(clientId: String, deviceType: Int = Device.TYPE_UNKNOWN): Metadata {
+    private fun meta(
+        clientId: String,
+        clientRecordVersion: Long,
+        deviceType: Int = Device.TYPE_UNKNOWN
+    ): Metadata {
         return Metadata.unknownRecordingMethod(
             clientRecordId = "sh_bridge_$clientId",
-            clientRecordVersion = CLIENT_RECORD_VERSION,
+            clientRecordVersion = clientRecordVersion.coerceAtLeast(1L),
             device = Device(type = deviceType)
         )
     }
 
+    private class RecordBuildTracker(
+        private val label: String,
+        private val onWarning: ((String) -> Unit)?
+    ) {
+        private var failures = 0
+        private var warnings = 0
+
+        fun warn(message: String) {
+            warnings++
+            if (warnings <= MAX_WARNINGS_PER_CATEGORY) {
+                onWarning?.invoke("[$label] $message")
+            }
+        }
+
+        inline fun <T> build(block: () -> T): T? {
+            return try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                failures++
+                if (failures <= MAX_WARNINGS_PER_CATEGORY) {
+                    onWarning?.invoke("[$label] 跳过异常记录: ${t.message ?: t::class.java.simpleName}")
+                }
+                null
+            }
+        }
+
+        fun reportOverflow() {
+            if (failures > MAX_WARNINGS_PER_CATEGORY) {
+                onWarning?.invoke("[$label] 另有 ${failures - MAX_WARNINGS_PER_CATEGORY} 条异常记录被跳过")
+            }
+            if (warnings > MAX_WARNINGS_PER_CATEGORY) {
+                onWarning?.invoke("[$label] 另有 ${warnings - MAX_WARNINGS_PER_CATEGORY} 条校验警告未逐条显示")
+            }
+        }
+    }
+
+    private fun sanitizeInstant(
+        time: Instant,
+        now: Instant,
+        tracker: RecordBuildTracker
+    ): Instant? {
+        if (!time.isAfter(now)) return time
+        val skewSeconds = Duration.between(now, time).seconds
+        return if (skewSeconds <= MAX_CLOCK_SKEW_SECONDS) {
+            now
+        } else {
+            tracker.warn("跳过未来时间戳记录 ($time > $now)")
+            null
+        }
+    }
+
+    private fun sanitizeInterval(
+        start: Instant,
+        end: Instant,
+        now: Instant,
+        tracker: RecordBuildTracker
+    ): Pair<Instant, Instant>? {
+        val effectiveStart = if (start.isAfter(now)) {
+            val skewSeconds = Duration.between(now, start).seconds
+            if (skewSeconds <= MAX_CLOCK_SKEW_SECONDS) {
+                now.minusMillis(2L)
+            } else {
+                tracker.warn("跳过未来时间段记录 ($start -> $end)")
+                return null
+            }
+        } else {
+            start
+        }
+        val effectiveEnd = minOf(end, now)
+        // Health Connect platform IPC truncates timestamps to epoch milliseconds.
+        if (effectiveEnd.toEpochMilli() <= effectiveStart.toEpochMilli()) {
+            return null
+        }
+        return effectiveStart to effectiveEnd
+    }
+
     // 1. Steps
-    fun mapSteps(items: List<BridgeStepBucket>): List<StepsRecord> = items.mapNotNull { item ->
-        if (item.count <= 0L || !item.endTime.isAfter(item.startTime)) return@mapNotNull null
-        StepsRecord(
-            count = item.count,
-            startTime = item.startTime,
-            startZoneOffset = item.zoneOffset,
-            endTime = item.endTime,
-            endZoneOffset = item.zoneOffset,
-            metadata = meta(item.id)
-        )
+    fun mapSteps(
+        items: List<BridgeStepBucket>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<StepsRecord> {
+        val tracker = RecordBuildTracker("步数", onWarning)
+        return items.mapNotNull { item ->
+            if (item.count !in 1L..1_000_000L) return@mapNotNull null
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
+            tracker.build {
+                StepsRecord(
+                    count = item.count,
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
     }
 
     // 2. Activity Summary (Active Calories + Total Calories + Distance)
-    fun mapActivitySummary(items: List<BridgeActivitySummary>): List<Record> {
+    fun mapActivitySummary(
+        items: List<BridgeActivitySummary>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<Record> {
+        val tracker = RecordBuildTracker("活动汇总", onWarning)
         val out = mutableListOf<Record>()
         items.forEach { item ->
-            if (!item.endTime.isAfter(item.startTime)) return@forEach
-            item.activeCaloriesKcal?.takeIf { it > 0.0 }?.let { kcal ->
-                out.add(
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@forEach
+            item.activeCaloriesKcal?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { kcal ->
+                tracker.build {
                     ActiveCaloriesBurnedRecord(
                         energy = Energy.kilocalories(kcal),
-                        startTime = item.startTime,
+                        startTime = sTime,
                         startZoneOffset = item.zoneOffset,
-                        endTime = item.endTime,
+                        endTime = eTime,
                         endZoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_active_cal")
+                        metadata = meta("${item.id}_active_cal", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
-            item.totalCaloriesKcal?.takeIf { it > 0.0 }?.let { kcal ->
-                out.add(
+            item.totalCaloriesKcal?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { kcal ->
+                tracker.build {
                     TotalCaloriesBurnedRecord(
                         energy = Energy.kilocalories(kcal),
-                        startTime = item.startTime,
+                        startTime = sTime,
                         startZoneOffset = item.zoneOffset,
-                        endTime = item.endTime,
+                        endTime = eTime,
                         endZoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_total_cal")
+                        metadata = meta("${item.id}_total_cal", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
-            item.distanceMeters?.takeIf { it > 0.0 }?.let { meters ->
-                out.add(
+            item.distanceMeters?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { meters ->
+                tracker.build {
                     DistanceRecord(
                         distance = Length.meters(meters),
-                        startTime = item.startTime,
+                        startTime = sTime,
                         startZoneOffset = item.zoneOffset,
-                        endTime = item.endTime,
+                        endTime = eTime,
                         endZoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_dist")
+                        metadata = meta("${item.id}_dist", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
         }
+        tracker.reportOverflow()
         return out
     }
 
     // 3. Heart Rate
-    fun mapHeartRate(items: List<BridgeHeartRateRecord>): List<HeartRateRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime) || item.samples.isEmpty()) {
-                return@mapNotNull null
-            }
-            val hcSamples = item.samples.mapNotNull { s ->
-                if (s.bpm !in 1L..300L) return@mapNotNull null
-                val clamped = clampInstant(s.time, item.startTime, item.endTime)
-                HeartRateRecord.Sample(time = clamped, beatsPerMinute = s.bpm)
-            }
+    fun mapHeartRate(
+        items: List<BridgeHeartRateRecord>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<HeartRateRecord> {
+        val tracker = RecordBuildTracker("心率", onWarning)
+        return items.mapNotNull { item ->
+            if (item.samples.isEmpty()) return@mapNotNull null
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
+            val hcSamples = item.samples
+                .mapNotNull { s ->
+                    if (s.bpm !in 1L..300L) return@mapNotNull null
+                    val clamped = clampInstant(s.time, sTime, eTime)
+                    HeartRateRecord.Sample(time = clamped, beatsPerMinute = s.bpm)
+                }
+                .sortedBy { it.time }
+                .distinctBy { it.time.toEpochMilli() }
             if (hcSamples.isEmpty()) return@mapNotNull null
 
-            HeartRateRecord(
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                samples = hcSamples,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
+            tracker.build {
+                HeartRateRecord(
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    samples = hcSamples,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 4. Resting Heart Rate (Estimated from Sleep Heart Rate)
-    fun mapRestingHeartRate(items: List<BridgeRestingHeartRate>): List<RestingHeartRateRecord> =
-        items.mapNotNull { item ->
+    fun mapRestingHeartRate(
+        items: List<BridgeRestingHeartRate>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<RestingHeartRateRecord> {
+        val tracker = RecordBuildTracker("静息心率推算", onWarning)
+        return items.mapNotNull { item ->
             if (item.bpm !in 20L..200L) return@mapNotNull null
-            RestingHeartRateRecord(
-                beatsPerMinute = item.bpm,
-                time = item.time,
-                zoneOffset = item.zoneOffset,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@mapNotNull null
+            tracker.build {
+                RestingHeartRateRecord(
+                    beatsPerMinute = item.bpm,
+                    time = ts,
+                    zoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 5. Sleep Sessions & Stages
-    fun mapSleep(items: List<BridgeSleepSession>): List<SleepSessionRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime)) return@mapNotNull null
+    fun mapSleep(
+        items: List<BridgeSleepSession>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<SleepSessionRecord> {
+        val tracker = RecordBuildTracker("睡眠", onWarning)
+        return items.mapNotNull { item ->
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
 
             // Health Connect strictly requires all stages to be within [startTime, endTime] and non-overlapping.
             val cleanedStages = item.stages
                 .mapNotNull { st ->
-                    val s = maxOf(st.startTime, item.startTime)
-                    val e = minOf(st.endTime, item.endTime)
-                    if (!e.isAfter(s)) return@mapNotNull null
+                    val s = maxOf(st.startTime, sTime)
+                    val e = minOf(st.endTime, eTime)
+                    if (e.toEpochMilli() <= s.toEpochMilli()) return@mapNotNull null
                     SleepSessionRecord.Stage(
                         startTime = s,
                         endTime = e,
@@ -138,10 +274,10 @@ object HealthConnectMapper {
                 .sortedBy { it.startTime }
 
             val nonOverlapping = mutableListOf<SleepSessionRecord.Stage>()
-            var cursor = item.startTime
+            var cursor = sTime
             for (st in cleanedStages) {
                 val adjStart = maxOf(st.startTime, cursor)
-                if (st.endTime.isAfter(adjStart)) {
+                if (st.endTime.toEpochMilli() > adjStart.toEpochMilli()) {
                     nonOverlapping.add(
                         SleepSessionRecord.Stage(
                             startTime = adjStart,
@@ -153,182 +289,278 @@ object HealthConnectMapper {
                 }
             }
 
-            SleepSessionRecord(
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                stages = nonOverlapping,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
+            tracker.build {
+                SleepSessionRecord(
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    stages = nonOverlapping,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 6. Blood Oxygen (SpO2)
-    fun mapBloodOxygen(items: List<BridgeBloodOxygen>): List<OxygenSaturationRecord> =
-        items.mapNotNull { item ->
-            if (item.percentage !in 0.0..100.0) return@mapNotNull null
-            OxygenSaturationRecord(
-                percentage = Percentage(item.percentage),
-                time = item.time,
-                zoneOffset = item.zoneOffset,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
-
-    // 7. Skin Temperature (Baseline + Deltas)
-    fun mapSkinTemperature(items: List<BridgeSkinTempWindow>): List<SkinTemperatureRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime) || item.samples.isEmpty()) {
-                return@mapNotNull null
-            }
-            // Compute window mean as baseline and store each point as delta from baseline,
-            // preserving exact absolute values (baseline + delta == original Samsung skin temp).
-            val baselineC = item.samples.map { it.tempCelsius }.average()
-            val deltas = item.samples.map { sample ->
-                val clampedTime = clampInstant(sample.time, item.startTime, item.endTime)
-                SkinTemperatureRecord.Delta(
-                    time = clampedTime,
-                    delta = TemperatureDelta.celsius(sample.tempCelsius - baselineC)
+    fun mapBloodOxygen(
+        items: List<BridgeBloodOxygen>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<OxygenSaturationRecord> {
+        val tracker = RecordBuildTracker("血氧", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.percentage.isFinite() || item.percentage !in 0.0..100.0) return@mapNotNull null
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@mapNotNull null
+            tracker.build {
+                OxygenSaturationRecord(
+                    percentage = Percentage(item.percentage),
+                    time = ts,
+                    zoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
                 )
             }
+        }.also { tracker.reportOverflow() }
+    }
 
-            SkinTemperatureRecord(
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                baseline = Temperature.celsius(baselineC),
-                deltas = deltas,
-                measurementLocation = SkinTemperatureRecord.MEASUREMENT_LOCATION_WRIST,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
+    // 7. Skin Temperature (Baseline + Deltas, half-open [startTime, endTime))
+    fun mapSkinTemperature(
+        items: List<BridgeSkinTempWindow>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<SkinTemperatureRecord> {
+        val tracker = RecordBuildTracker("皮肤温度", onWarning)
+        return items.mapNotNull { item ->
+            val validSamples = item.samples.filter {
+                it.tempCelsius.isFinite() && it.tempCelsius in 15.0..45.0
+            }
+            if (validSamples.isEmpty()) return@mapNotNull null
+
+            // HC 1.1.0 SkinTemperatureRecord enforces strictly half-open [startTime, endTime):
+            // maxDelta.time MUST be strictly before endTime (at millisecond resolution).
+            val desiredEnd = maxOf(item.endTime, validSamples.maxOf { it.time }.plusMillis(1L))
+            val (sTime, eTime) = sanitizeInterval(item.startTime, desiredEnd, now, tracker)
+                ?: return@mapNotNull null
+            val maxSampleInstant = Instant.ofEpochMilli(eTime.toEpochMilli() - 1L)
+            if (maxSampleInstant.isBefore(sTime)) return@mapNotNull null
+
+            val dedupedSamples = validSamples
+                .map { sample ->
+                    val clampedTime = clampInstant(sample.time, sTime, maxSampleInstant)
+                    BridgeSkinTempSample(time = clampedTime, tempCelsius = sample.tempCelsius)
+                }
+                .sortedBy { it.time }
+                .distinctBy { it.time.toEpochMilli() }
+
+            if (dedupedSamples.isEmpty()) return@mapNotNull null
+
+            val baselineC = dedupedSamples.map { it.tempCelsius }.average()
+            if (!baselineC.isFinite() || baselineC !in 15.0..45.0) return@mapNotNull null
+
+            val deltas = dedupedSamples.mapNotNull { sample ->
+                val deltaC = sample.tempCelsius - baselineC
+                if (!deltaC.isFinite() || deltaC !in -30.0..30.0) return@mapNotNull null
+                SkinTemperatureRecord.Delta(
+                    time = sample.time,
+                    delta = TemperatureDelta.celsius(deltaC)
+                )
+            }
+            if (deltas.isEmpty()) return@mapNotNull null
+
+            tracker.build {
+                SkinTemperatureRecord(
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    baseline = Temperature.celsius(baselineC),
+                    deltas = deltas,
+                    measurementLocation = SkinTemperatureRecord.MEASUREMENT_LOCATION_WRIST,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 8. Body Temperature
-    fun mapBodyTemperature(items: List<BridgeBodyTemperature>): List<BodyTemperatureRecord> =
-        items.mapNotNull { item ->
-            if (item.tempCelsius !in 0.0..100.0) return@mapNotNull null
-            BodyTemperatureRecord(
-                temperature = Temperature.celsius(item.tempCelsius),
-                time = item.time,
-                zoneOffset = item.zoneOffset,
-                metadata = meta(item.id)
-            )
-        }
+    fun mapBodyTemperature(
+        items: List<BridgeBodyTemperature>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<BodyTemperatureRecord> {
+        val tracker = RecordBuildTracker("体温", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.tempCelsius.isFinite() || item.tempCelsius !in 0.0..100.0) return@mapNotNull null
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@mapNotNull null
+            tracker.build {
+                BodyTemperatureRecord(
+                    temperature = Temperature.celsius(item.tempCelsius),
+                    time = ts,
+                    zoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
-    // 9. Body Composition (Expands to 6 Health Connect Record Types)
-    fun mapBodyComposition(items: List<BridgeBodyComposition>): List<Record> {
+    // 9. Body Composition (Expands to up to 6 Health Connect Record Types)
+    fun mapBodyComposition(
+        items: List<BridgeBodyComposition>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<Record> {
+        val tracker = RecordBuildTracker("身体成分", onWarning)
         val out = mutableListOf<Record>()
         items.forEach { item ->
-            item.weightKg?.let { kg ->
-                out.add(
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@forEach
+            item.weightKg?.takeIf { it.isFinite() && it in 1.0..1000.0 }?.let { kg ->
+                tracker.build {
                     WeightRecord(
                         weight = Mass.kilograms(kg),
-                        time = item.time,
+                        time = ts,
                         zoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_weight")
+                        metadata = meta("${item.id}_weight", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
-            item.heightCm?.let { cm ->
+            item.heightCm?.takeIf { it.isFinite() }?.let { cm ->
                 val meters = cm / 100.0
                 if (meters in 0.1..3.0) {
-                    out.add(
+                    tracker.build {
                         HeightRecord(
                             height = Length.meters(meters),
-                            time = item.time,
+                            time = ts,
                             zoneOffset = item.zoneOffset,
-                            metadata = meta("${item.id}_height")
+                            metadata = meta("${item.id}_height", clientRecordVersion)
                         )
-                    )
+                    }?.let { out.add(it) }
                 }
             }
-            item.bodyFatPercent?.let { pct ->
-                out.add(
+            item.bodyFatPercent?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { pct ->
+                tracker.build {
                     BodyFatRecord(
                         percentage = Percentage(pct),
-                        time = item.time,
+                        time = ts,
                         zoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_bodyfat")
+                        metadata = meta("${item.id}_bodyfat", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
             // Prefer fat-free mass; fall back to skeletal muscle mass if fat-free mass is absent
             val leanMassKg = item.fatFreeMassKg ?: item.skeletalMuscleMassKg
-            leanMassKg?.let { kg ->
-                out.add(
+            leanMassKg?.takeIf { it.isFinite() && it in 0.1..1000.0 }?.let { kg ->
+                tracker.build {
                     LeanBodyMassRecord(
                         mass = Mass.kilograms(kg),
-                        time = item.time,
+                        time = ts,
                         zoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_leanmass")
+                        metadata = meta("${item.id}_leanmass", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
-            item.totalBodyWaterLiters?.let { liters ->
+            item.totalBodyWaterLiters?.takeIf { it.isFinite() && it in 0.1..1000.0 }?.let { liters ->
                 // 1 liter of body water ≈ 1 kilogram
-                out.add(
+                tracker.build {
                     BodyWaterMassRecord(
                         mass = Mass.kilograms(liters),
-                        time = item.time,
+                        time = ts,
                         zoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_watermass")
+                        metadata = meta("${item.id}_watermass", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
-            item.basalMetabolicRateKcalPerDay?.let { kcalPerDay ->
-                out.add(
+            item.basalMetabolicRateKcalPerDay?.takeIf { it.isFinite() && it in 1.0..10_000.0 }?.let { kcalPerDay ->
+                tracker.build {
                     BasalMetabolicRateRecord(
                         basalMetabolicRate = Power.kilocaloriesPerDay(kcalPerDay),
-                        time = item.time,
+                        time = ts,
                         zoneOffset = item.zoneOffset,
-                        metadata = meta("${item.id}_bmr")
+                        metadata = meta("${item.id}_bmr", clientRecordVersion)
                     )
-                )
+                }?.let { out.add(it) }
             }
         }
+        tracker.reportOverflow()
         return out
     }
 
     // 10. Blood Pressure
-    fun mapBloodPressure(items: List<BridgeBloodPressure>): List<BloodPressureRecord> =
-        items.map { item ->
-            BloodPressureRecord(
-                systolic = Pressure.millimetersOfMercury(item.systolicMmHg),
-                diastolic = Pressure.millimetersOfMercury(item.diastolicMmHg),
-                time = item.time,
-                zoneOffset = item.zoneOffset,
-                metadata = meta(item.id)
-            )
-        }
+    fun mapBloodPressure(
+        items: List<BridgeBloodPressure>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<BloodPressureRecord> {
+        val tracker = RecordBuildTracker("血压", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.systolicMmHg.isFinite() || !item.diastolicMmHg.isFinite()) return@mapNotNull null
+            if (item.systolicMmHg !in 20.0..300.0 || item.diastolicMmHg !in 10.0..200.0) return@mapNotNull null
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@mapNotNull null
+            tracker.build {
+                BloodPressureRecord(
+                    systolic = Pressure.millimetersOfMercury(item.systolicMmHg),
+                    diastolic = Pressure.millimetersOfMercury(item.diastolicMmHg),
+                    time = ts,
+                    zoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 11. Blood Glucose
-    fun mapBloodGlucose(items: List<BridgeBloodGlucose>): List<BloodGlucoseRecord> =
-        items.map { item ->
-            BloodGlucoseRecord(
-                level = BloodGlucose.millimolesPerLiter(item.levelMmolPerL),
-                specimenSource = mapSpecimenSource(item.measurementTypeName, item.sampleSourceName),
-                mealType = MealType.MEAL_TYPE_UNKNOWN,
-                relationToMeal = mapRelationToMeal(item.mealStatusName),
-                time = item.time,
-                zoneOffset = item.zoneOffset,
-                metadata = meta(item.id)
-            )
-        }
+    fun mapBloodGlucose(
+        items: List<BridgeBloodGlucose>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<BloodGlucoseRecord> {
+        val tracker = RecordBuildTracker("血糖", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.levelMmolPerL.isFinite() || item.levelMmolPerL !in 0.0..50.0) return@mapNotNull null
+            val ts = sanitizeInstant(item.time, now, tracker) ?: return@mapNotNull null
+            tracker.build {
+                BloodGlucoseRecord(
+                    level = BloodGlucose.millimolesPerLiter(item.levelMmolPerL),
+                    specimenSource = mapSpecimenSource(item.measurementTypeName, item.sampleSourceName),
+                    mealType = MealType.MEAL_TYPE_UNKNOWN,
+                    relationToMeal = mapRelationToMeal(item.mealStatusName),
+                    time = ts,
+                    zoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 12. Floors Climbed
-    fun mapFloorsClimbed(items: List<BridgeFloorsClimbed>): List<FloorsClimbedRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime) || item.floors <= 0.0) return@mapNotNull null
-            FloorsClimbedRecord(
-                floors = item.floors,
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                metadata = meta(item.id, Device.TYPE_WATCH)
-            )
-        }
+    fun mapFloorsClimbed(
+        items: List<BridgeFloorsClimbed>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<FloorsClimbedRecord> {
+        val tracker = RecordBuildTracker("爬楼", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.floors.isFinite() || item.floors !in 0.001..1_000_000.0) return@mapNotNull null
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
+            tracker.build {
+                FloorsClimbedRecord(
+                    floors = item.floors,
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 13. Exercise Sessions + Optional GPS Routes + VO2Max/Elevation/Speed/Power/Calories/Distance
     fun mapExercises(
@@ -339,181 +571,259 @@ object HealthConnectMapper {
         includeVo2Max: Boolean,
         includeElevation: Boolean,
         includeSpeed: Boolean,
-        includePower: Boolean
+        includePower: Boolean,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
     ): List<Record> {
+        val tracker = RecordBuildTracker("运动", onWarning)
         val out = mutableListOf<Record>()
         items.forEach { item ->
-            if (!item.endTime.isAfter(item.startTime)) return@forEach
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@forEach
 
             val exerciseRoute = if (includeRoute && item.route.isNotEmpty()) {
-                val locs = item.route.map { loc ->
-                    ExerciseRoute.Location(
-                        time = clampInstant(loc.timestamp, item.startTime, item.endTime),
-                        latitude = loc.latitude,
-                        longitude = loc.longitude,
-                        altitude = loc.altitudeMeters?.let { Length.meters(it) },
-                        horizontalAccuracy = loc.accuracyMeters?.let { Length.meters(it) }
-                    )
+                val maxRouteTime = Instant.ofEpochMilli(eTime.toEpochMilli() - 1L)
+                val locs = if (!maxRouteTime.isBefore(sTime)) {
+                    item.route
+                        .filter { loc ->
+                            loc.latitude.isFinite() && loc.latitude in -90.0..90.0 &&
+                                loc.longitude.isFinite() && loc.longitude in -180.0..180.0 &&
+                                !loc.timestamp.isBefore(sTime) &&
+                                !loc.timestamp.isAfter(eTime.plusSeconds(1L))
+                        }
+                        .map { loc ->
+                            // HC 1.1.0 ExerciseSessionRecord enforces route.last.time < endTime strictly.
+                            val safeTime = if (loc.timestamp.toEpochMilli() >= eTime.toEpochMilli()) {
+                                maxRouteTime
+                            } else {
+                                loc.timestamp
+                            }
+                            ExerciseRoute.Location(
+                                time = safeTime,
+                                latitude = loc.latitude,
+                                longitude = loc.longitude,
+                                altitude = loc.altitudeMeters?.takeIf { it.isFinite() }?.let { Length.meters(it) },
+                                horizontalAccuracy = loc.accuracyMeters
+                                    ?.takeIf { it.isFinite() && it >= 0.0 }
+                                    ?.let { Length.meters(it) }
+                            )
+                        }
+                        .sortedBy { it.time }
+                        .distinctBy { it.time.toEpochMilli() }
+                } else {
+                    emptyList()
                 }
-                ExerciseRoute(locs)
+
+                val routeValid = locs.isNotEmpty() &&
+                    !locs.first().time.isBefore(sTime) &&
+                    locs.last().time.toEpochMilli() < eTime.toEpochMilli() &&
+                    locs.zipWithNext().all { (a, b) -> a.time.isBefore(b.time) }
+
+                if (routeValid) {
+                    try {
+                        ExerciseRoute(locs)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        tracker.warn("运动 ${item.id} 的 GPS 路线校验失败，已保留运动记录本身: ${t.message}")
+                        null
+                    }
+                } else {
+                    null
+                }
             } else {
                 null
             }
 
-            out.add(
+            tracker.build {
                 ExerciseSessionRecord(
-                    startTime = item.startTime,
+                    startTime = sTime,
                     startZoneOffset = item.zoneOffset,
-                    endTime = item.endTime,
+                    endTime = eTime,
                     endZoneOffset = item.zoneOffset,
                     exerciseType = mapExerciseType(item.exerciseTypeName),
                     title = item.customTitle,
                     exerciseRoute = exerciseRoute,
-                    metadata = meta(item.id, Device.TYPE_WATCH)
+                    metadata = meta(item.id, clientRecordVersion, Device.TYPE_WATCH)
                 )
-            )
+            }?.let { out.add(it) }
 
             if (includeCalories) {
-                item.caloriesKcal?.takeIf { it > 0.0 }?.let { kcal ->
-                    out.add(
+                item.caloriesKcal?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { kcal ->
+                    tracker.build {
                         TotalCaloriesBurnedRecord(
                             energy = Energy.kilocalories(kcal),
-                            startTime = item.startTime,
+                            startTime = sTime,
                             startZoneOffset = item.zoneOffset,
-                            endTime = item.endTime,
+                            endTime = eTime,
                             endZoneOffset = item.zoneOffset,
-                            metadata = meta("${item.id}_cal", Device.TYPE_WATCH)
+                            metadata = meta("${item.id}_cal", clientRecordVersion, Device.TYPE_WATCH)
                         )
-                    )
+                    }?.let { out.add(it) }
                 }
             }
 
             if (includeDistance) {
-                item.distanceMeters?.takeIf { it > 0.0 }?.let { meters ->
-                    out.add(
+                item.distanceMeters?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { meters ->
+                    tracker.build {
                         DistanceRecord(
                             distance = Length.meters(meters),
-                            startTime = item.startTime,
+                            startTime = sTime,
                             startZoneOffset = item.zoneOffset,
-                            endTime = item.endTime,
+                            endTime = eTime,
                             endZoneOffset = item.zoneOffset,
-                            metadata = meta("${item.id}_dist", Device.TYPE_WATCH)
+                            metadata = meta("${item.id}_dist", clientRecordVersion, Device.TYPE_WATCH)
                         )
-                    )
+                    }?.let { out.add(it) }
                 }
             }
 
             if (includeVo2Max) {
-                item.vo2Max?.let { vo2 ->
-                    out.add(
+                item.vo2Max?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { vo2 ->
+                    tracker.build {
                         Vo2MaxRecord(
                             vo2MillilitersPerMinuteKilogram = vo2,
                             measurementMethod = Vo2MaxRecord.MEASUREMENT_METHOD_OTHER,
-                            time = item.endTime,
+                            time = eTime,
                             zoneOffset = item.zoneOffset,
-                            metadata = meta("${item.id}_vo2max", Device.TYPE_WATCH)
+                            metadata = meta("${item.id}_vo2max", clientRecordVersion, Device.TYPE_WATCH)
                         )
-                    )
+                    }?.let { out.add(it) }
                 }
             }
 
             if (includeElevation) {
-                item.altitudeGainMeters?.takeIf { it > 0.0 }?.let { gain ->
-                    out.add(
+                item.altitudeGainMeters?.takeIf { it.isFinite() && it in 0.001..1_000_000.0 }?.let { gain ->
+                    tracker.build {
                         ElevationGainedRecord(
                             elevation = Length.meters(gain),
-                            startTime = item.startTime,
+                            startTime = sTime,
                             startZoneOffset = item.zoneOffset,
-                            endTime = item.endTime,
+                            endTime = eTime,
                             endZoneOffset = item.zoneOffset,
-                            metadata = meta("${item.id}_elev", Device.TYPE_WATCH)
+                            metadata = meta("${item.id}_elev", clientRecordVersion, Device.TYPE_WATCH)
                         )
-                    )
+                    }?.let { out.add(it) }
                 }
             }
 
             if (includeSpeed && item.speedSamples.isNotEmpty()) {
-                val samples = item.speedSamples.map { s ->
-                    SpeedRecord.Sample(
-                        time = clampInstant(s.timestamp, item.startTime, item.endTime),
-                        speed = Velocity.metersPerSecond(s.metersPerSecond)
-                    )
+                val samples = item.speedSamples
+                    .filter { it.metersPerSecond.isFinite() && it.metersPerSecond in 0.0..100.0 }
+                    .map { s ->
+                        SpeedRecord.Sample(
+                            time = clampInstant(s.timestamp, sTime, eTime),
+                            speed = Velocity.metersPerSecond(s.metersPerSecond)
+                        )
+                    }
+                    .sortedBy { it.time }
+                    .distinctBy { it.time.toEpochMilli() }
+                if (samples.isNotEmpty()) {
+                    tracker.build {
+                        SpeedRecord(
+                            startTime = sTime,
+                            startZoneOffset = item.zoneOffset,
+                            endTime = eTime,
+                            endZoneOffset = item.zoneOffset,
+                            samples = samples,
+                            metadata = meta("${item.id}_speed", clientRecordVersion, Device.TYPE_WATCH)
+                        )
+                    }?.let { out.add(it) }
                 }
-                out.add(
-                    SpeedRecord(
-                        startTime = item.startTime,
-                        startZoneOffset = item.zoneOffset,
-                        endTime = item.endTime,
-                        endZoneOffset = item.zoneOffset,
-                        samples = samples,
-                        metadata = meta("${item.id}_speed", Device.TYPE_WATCH)
-                    )
-                )
             }
 
             if (includePower && item.powerSamples.isNotEmpty()) {
-                val samples = item.powerSamples.map { p ->
-                    PowerRecord.Sample(
-                        time = clampInstant(p.timestamp, item.startTime, item.endTime),
-                        power = Power.watts(p.watts)
-                    )
+                val samples = item.powerSamples
+                    .filter { it.watts.isFinite() && it.watts in 0.0..10_000.0 }
+                    .map { p ->
+                        PowerRecord.Sample(
+                            time = clampInstant(p.timestamp, sTime, eTime),
+                            power = Power.watts(p.watts)
+                        )
+                    }
+                    .sortedBy { it.time }
+                    .distinctBy { it.time.toEpochMilli() }
+                if (samples.isNotEmpty()) {
+                    tracker.build {
+                        PowerRecord(
+                            startTime = sTime,
+                            startZoneOffset = item.zoneOffset,
+                            endTime = eTime,
+                            endZoneOffset = item.zoneOffset,
+                            samples = samples,
+                            metadata = meta("${item.id}_power", clientRecordVersion, Device.TYPE_WATCH)
+                        )
+                    }?.let { out.add(it) }
                 }
-                out.add(
-                    PowerRecord(
-                        startTime = item.startTime,
-                        startZoneOffset = item.zoneOffset,
-                        endTime = item.endTime,
-                        endZoneOffset = item.zoneOffset,
-                        samples = samples,
-                        metadata = meta("${item.id}_power", Device.TYPE_WATCH)
-                    )
-                )
             }
         }
+        tracker.reportOverflow()
         return out
     }
 
     // 14. Water Intake
-    fun mapWaterIntake(items: List<BridgeWaterIntake>): List<HydrationRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime) || item.amountMl <= 0.0) return@mapNotNull null
-            HydrationRecord(
-                volume = Volume.milliliters(item.amountMl),
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                metadata = meta(item.id)
-            )
-        }
+    fun mapWaterIntake(
+        items: List<BridgeWaterIntake>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<HydrationRecord> {
+        val tracker = RecordBuildTracker("饮水", onWarning)
+        return items.mapNotNull { item ->
+            if (!item.amountMl.isFinite() || item.amountMl !in 0.1..100_000.0) return@mapNotNull null
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
+            tracker.build {
+                HydrationRecord(
+                    volume = Volume.milliliters(item.amountMl),
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // 15. Nutrition
-    fun mapNutrition(items: List<BridgeNutrition>): List<NutritionRecord> =
-        items.mapNotNull { item ->
-            if (!item.endTime.isAfter(item.startTime)) return@mapNotNull null
-            NutritionRecord(
-                startTime = item.startTime,
-                startZoneOffset = item.zoneOffset,
-                endTime = item.endTime,
-                endZoneOffset = item.zoneOffset,
-                name = item.title,
-                mealType = mapMealType(item.mealTypeName),
-                energy = item.caloriesKcal?.let { Energy.kilocalories(it) },
-                protein = item.proteinGrams?.let { Mass.grams(it) },
-                totalCarbohydrate = item.carbohydrateGrams?.let { Mass.grams(it) },
-                totalFat = item.totalFatGrams?.let { Mass.grams(it) },
-                saturatedFat = item.saturatedFatGrams?.let { Mass.grams(it) },
-                transFat = item.transFatGrams?.let { Mass.grams(it) },
-                polyunsaturatedFat = item.polyunsaturatedFatGrams?.let { Mass.grams(it) },
-                monounsaturatedFat = item.monounsaturatedFatGrams?.let { Mass.grams(it) },
-                dietaryFiber = item.dietaryFiberGrams?.let { Mass.grams(it) },
-                sugar = item.sugarGrams?.let { Mass.grams(it) },
-                cholesterol = item.cholesterolMg?.let { Mass.milligrams(it) },
-                sodium = item.sodiumMg?.let { Mass.milligrams(it) },
-                potassium = item.potassiumMg?.let { Mass.milligrams(it) },
-                metadata = meta(item.id)
-            )
-        }
+    fun mapNutrition(
+        items: List<BridgeNutrition>,
+        now: Instant = Instant.now(),
+        clientRecordVersion: Long = now.toEpochMilli().coerceAtLeast(2L),
+        onWarning: ((String) -> Unit)? = null
+    ): List<NutritionRecord> {
+        val tracker = RecordBuildTracker("饮食营养", onWarning)
+        return items.mapNotNull { item ->
+            val (sTime, eTime) = sanitizeInterval(item.startTime, item.endTime, now, tracker)
+                ?: return@mapNotNull null
+            tracker.build {
+                NutritionRecord(
+                    startTime = sTime,
+                    startZoneOffset = item.zoneOffset,
+                    endTime = eTime,
+                    endZoneOffset = item.zoneOffset,
+                    name = item.title,
+                    mealType = mapMealType(item.mealTypeName),
+                    energy = item.caloriesKcal?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Energy.kilocalories(it) },
+                    protein = item.proteinGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    totalCarbohydrate = item.carbohydrateGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    totalFat = item.totalFatGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    saturatedFat = item.saturatedFatGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    transFat = item.transFatGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    polyunsaturatedFat = item.polyunsaturatedFatGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    monounsaturatedFat = item.monounsaturatedFatGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    dietaryFiber = item.dietaryFiberGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    sugar = item.sugarGrams?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.grams(it) },
+                    cholesterol = item.cholesterolMg?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.milligrams(it) },
+                    sodium = item.sodiumMg?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.milligrams(it) },
+                    potassium = item.potassiumMg?.takeIf { it.isFinite() && it in 0.0..100_000.0 }?.let { Mass.milligrams(it) },
+                    metadata = meta(item.id, clientRecordVersion)
+                )
+            }
+        }.also { tracker.reportOverflow() }
+    }
 
     // =========================================================================
     // Enum / Helper Mappings

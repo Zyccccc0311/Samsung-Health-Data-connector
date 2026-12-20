@@ -14,6 +14,7 @@ import com.shbridge.app.samsung.SamsungHealthReader
 import com.shbridge.app.sync.BridgeSyncManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +47,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private val hcWriter = HealthConnectWriter(application)
     private val syncManager = BridgeSyncManager(samsungReader, hcWriter)
     private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss")
+    private var refreshJob: Job? = null
 
     private val _uiState = MutableStateFlow(BridgeUiState())
     val uiState: StateFlow<BridgeUiState> = _uiState.asStateFlow()
@@ -64,7 +66,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshStatus() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             val selected = _uiState.value.selectedCategories
             val samsungInstalled = samsungReader.isSamsungHealthInstalled()
             val hcAvail = hcWriter.getAvailability()
@@ -75,7 +78,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
             if (samsungInstalled && samsungRequired.isNotEmpty()) {
                 val res = withContext(Dispatchers.IO) {
-                    runCatching { samsungReader.getGrantedPermissions(selected) }
+                    try {
+                        Result.success(samsungReader.getGrantedPermissions(selected))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
                 }
                 res.onSuccess { granted ->
                     samsungGrantedCount = granted.size
@@ -97,7 +106,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 val hcRequired = hcWriter.writePermissionsFor(selected)
                 hcRequiredCount = hcRequired.size
                 val hcGranted = withContext(Dispatchers.IO) {
-                    runCatching { hcWriter.getGrantedPermissions() }.getOrDefault(emptySet())
+                    try {
+                        hcWriter.getGrantedPermissions()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptySet()
+                    }
                 }
                 hcGrantedCount = hcRequired.count { it in hcGranted }
             }
@@ -126,14 +141,30 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             }
             appendLog(LogLevel.INFO, "正在向 Samsung Health 申请 ${selected.size} 类指标的只读权限...")
             val result = withContext(Dispatchers.IO) {
-                runCatching { samsungReader.requestPermissions(activity, selected) }
+                try {
+                    Result.success(samsungReader.requestPermissions(activity, selected))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
             }
+            var launchedResolution = false
             result.onSuccess { granted ->
                 appendLog(LogLevel.SUCCESS, "Samsung Health 授权返回：已授予 ${granted.size} 项权限。")
             }.onFailure { err ->
                 if (err is ResolvablePlatformException && err.hasResolution) {
-                    appendLog(LogLevel.WARN, "Samsung Health 需要平台处理（code=${err.errorCode}），正在拉起解决界面...")
-                    runCatching { err.resolve(activity) }
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        appendLog(LogLevel.WARN, "Samsung Health 需要平台处理（code=${err.errorCode}），正在拉起解决界面...")
+                        runCatching {
+                            err.resolve(activity)
+                            launchedResolution = true
+                        }.onFailure { resolveErr ->
+                            appendLog(LogLevel.ERROR, "无法拉起 Samsung Health 解决界面: ${resolveErr.message ?: resolveErr::class.java.simpleName}")
+                        }
+                    } else {
+                        appendLog(LogLevel.WARN, "页面已重建，请重试点击“授权三星”。")
+                    }
                 } else {
                     val detail = if (err is HealthDataException) {
                         "code=${err.errorCode}, ${err.errorMessage ?: err.message}"
@@ -146,12 +177,22 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
-            refreshStatus()
+            if (!launchedResolution) {
+                refreshStatus()
+            }
         }
     }
 
     fun getRequiredHealthConnectPermissions(): Set<String> {
         return hcWriter.writePermissionsFor(_uiState.value.selectedCategories)
+    }
+
+    fun onEmptyHealthConnectPermissionRequest() {
+        if (_uiState.value.selectedCategories.isEmpty()) {
+            appendLog(LogLevel.WARN, "请先至少勾选一项指标再申请 Health Connect 写入权限。")
+        } else {
+            appendLog(LogLevel.WARN, "所选指标在当前设备的 Health Connect 版本下暂无可申请的写入权限（例如设备暂不支持皮肤温度）。")
+        }
     }
 
     fun onHealthConnectPermissionsResult(granted: Set<String>) {
