@@ -27,7 +27,6 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
-import java.time.temporal.ChronoUnit
 import kotlin.math.roundToInt
 
 /**
@@ -39,6 +38,28 @@ class SamsungHealthReader(private val context: Context) {
 
     companion object {
         const val SAMSUNG_HEALTH_PACKAGE = "com.sec.android.app.shealth"
+
+        internal fun stepGroupMinutesForRange(rangeDays: Long): Int = when {
+            rangeDays <= 14L -> 1
+            rangeDays <= 31L -> 5
+            else -> 15
+        }
+
+        internal fun buildStepBucketId(startTime: Instant, groupMinutes: Int): String {
+            val stepSeconds = groupMinutes.coerceAtLeast(1) * 60L
+            val alignedEpochMillis = (startTime.epochSecond / stepSeconds) * stepSeconds * 1000L
+            return "steps_${groupMinutes}m_$alignedEpochMillis"
+        }
+
+        internal fun computeStepQuerySplit(
+            start: LocalDateTime,
+            end: LocalDateTime,
+            rangeDays: Long
+        ): LocalDateTime? {
+            if (rangeDays <= 14L) return null
+            val recentStart = end.toLocalDate().minusDays(6L).atStartOfDay()
+            return recentStart.takeIf { start.isBefore(recentStart) && recentStart.isBefore(end) }
+        }
     }
 
     private val store: HealthDataStore by lazy {
@@ -59,6 +80,14 @@ class SamsungHealthReader(private val context: Context) {
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun getSamsungHealthGrantedHcWritePermissions(permissions: Set<String>): Set<String> {
+        if (!isSamsungHealthInstalled()) return emptySet()
+        return permissions.filterTo(mutableSetOf()) { perm ->
+            context.packageManager.checkPermission(perm, SAMSUNG_HEALTH_PACKAGE) ==
+                PackageManager.PERMISSION_GRANTED
         }
     }
 
@@ -176,15 +205,53 @@ class SamsungHealthReader(private val context: Context) {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Steps (Hourly Aggregated)
+    // 1. Steps (Tiered: recent 7 days always 1-minute; older history 5m/15m)
     // -------------------------------------------------------------------------
-    suspend fun readHourlySteps(
+    suspend fun readSteps(
         start: LocalDateTime,
         end: LocalDateTime,
+        rangeDays: Long = 7L,
         maxInstant: Instant = Instant.now()
     ): List<BridgeStepBucket> {
-        val filter = LocalTimeFilter.of(start, end)
-        val group = LocalTimeGroup.of(LocalTimeGroupUnit.HOURLY, 1)
+        val splitLocal = computeStepQuerySplit(start, end, rangeDays)
+        if (splitLocal == null) {
+            return readStepsSingleTier(
+                tierStart = start,
+                tierEnd = end,
+                groupMinutes = stepGroupMinutesForRange(rangeDays),
+                minInstant = null,
+                maxInstant = maxInstant
+            )
+        }
+        val zone = ZoneId.systemDefault()
+        val splitInstant = minOf(splitLocal.atZone(zone).toInstant(), maxInstant)
+        val histGroup = stepGroupMinutesForRange(rangeDays)
+        val historical = readStepsSingleTier(
+            tierStart = start,
+            tierEnd = splitLocal,
+            groupMinutes = histGroup,
+            minInstant = null,
+            maxInstant = splitInstant
+        )
+        val recent = readStepsSingleTier(
+            tierStart = splitLocal,
+            tierEnd = end,
+            groupMinutes = 1,
+            minInstant = splitInstant,
+            maxInstant = maxInstant
+        )
+        return (historical + recent).sortedBy { it.startTime }
+    }
+
+    private suspend fun readStepsSingleTier(
+        tierStart: LocalDateTime,
+        tierEnd: LocalDateTime,
+        groupMinutes: Int,
+        minInstant: Instant?,
+        maxInstant: Instant
+    ): List<BridgeStepBucket> {
+        val filter = LocalTimeFilter.of(tierStart, tierEnd)
+        val group = LocalTimeGroup.of(LocalTimeGroupUnit.MINUTELY, groupMinutes)
 
         val rows = aggregateAllPages { token ->
             DataType.StepsType.TOTAL.requestBuilder
@@ -198,13 +265,13 @@ class SamsungHealthReader(private val context: Context) {
         rows.forEach { agg ->
             val count = agg.value ?: return@forEach
             if (count !in 1L..1_000_000L) return@forEach
-            val sTime = agg.startTime
-            if (sTime.isAfter(maxInstant)) return@forEach
-            val rawEnd = agg.endTime.takeIf { it.isAfter(sTime) } ?: sTime.plusSeconds(3600)
+            val rawStart = agg.startTime
+            val sTime = if (minInstant != null && rawStart.isBefore(minInstant)) minInstant else rawStart
+            if (!sTime.isBefore(maxInstant)) return@forEach
+            val rawEnd = agg.endTime.takeIf { it.isAfter(sTime) } ?: sTime.plusSeconds(groupMinutes * 60L)
             val eTime = minOf(rawEnd, maxInstant)
             if (eTime.toEpochMilli() <= sTime.toEpochMilli()) return@forEach
-            val hourStartMillis = sTime.truncatedTo(ChronoUnit.HOURS).toEpochMilli()
-            val bucketId = "steps_1h_$hourStartMillis"
+            val bucketId = buildStepBucketId(sTime, groupMinutes)
             byBucketId[bucketId] = BridgeStepBucket(
                 id = bucketId,
                 startTime = sTime,

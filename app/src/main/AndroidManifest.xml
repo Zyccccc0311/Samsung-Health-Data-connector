@@ -3,6 +3,8 @@
 
     <!-- Health Connect Write Permissions (All mappable Samsung Health metrics) -->
     <uses-permission android:name="android.permission.health.WRITE_STEPS" />
+    <!-- On-demand diagnostic read permission for step reconciliation audit only -->
+    <uses-permission android:name="android.permission.health.READ_STEPS" />
     <uses-permission android:name="android.permission.health.WRITE_ACTIVE_CALORIES_BURNED" />
     <uses-permission android:name="android.permission.health.WRITE_TOTAL_CALORIES_BURNED" />
     <uses-permission android:name="android.permission.health.WRITE_DISTANCE" />

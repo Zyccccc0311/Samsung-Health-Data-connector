@@ -122,6 +122,7 @@ class BridgeSyncManager(
                     category = category,
                     start = start,
                     end = nowLocal,
+                    rangeDays = rangeDays,
                     startInstant = startInstant,
                     nowInstant = nowInstant,
                     syncVersion = syncVersion,
@@ -161,6 +162,7 @@ class BridgeSyncManager(
         category: MetricCategory,
         start: LocalDateTime,
         end: LocalDateTime,
+        rangeDays: Long,
         startInstant: Instant,
         nowInstant: Instant,
         syncVersion: Long,
@@ -185,15 +187,33 @@ class BridgeSyncManager(
                 if (!hasHcPerm(StepsRecord::class)) {
                     return skipped(category, "缺少 Health Connect 步数写入权限")
                 }
-                val raw = samsungReader.readHourlySteps(start, end, maxInstant = nowInstant)
+                val raw = samsungReader.readSteps(
+                    start = start,
+                    end = end,
+                    rangeDays = rangeDays,
+                    maxInstant = nowInstant
+                )
                 val mapped = HealthConnectMapper.mapSteps(
                     items = raw,
                     now = nowInstant,
                     clientRecordVersion = syncVersion,
                     onWarning = warnLog
                 )
+                hcWriter.deleteOwnRecordsInRange(
+                    recordClass = StepsRecord::class,
+                    startInstant = startInstant,
+                    endInstant = nowInstant,
+                    onWarning = warnLog
+                )
                 val written = hcWriter.insertRecordsChunked(mapped, warnLog)
-                onLog(LogLevel.SUCCESS, "[步数] 读取 ${raw.size} 小时桶，写入 $written 条")
+                val totalSteps = raw.sumOf { it.count }
+                val histMin = SamsungHealthReader.stepGroupMinutesForRange(rangeDays)
+                val bucketDesc = if (histMin == 1) {
+                    "${raw.size} 个 1 分钟桶"
+                } else {
+                    "近 7 天 1 分钟桶 + 历史 $histMin 分钟桶，共 ${raw.size} 条"
+                }
+                onLog(LogLevel.SUCCESS, "[步数] 读取 $totalSteps 步（$bucketDesc），写入 $written 条")
                 return success(category, raw.size, written)
             }
 
@@ -214,6 +234,30 @@ class BridgeSyncManager(
                     (rec is ActiveCaloriesBurnedRecord && canActiveCal) ||
                         (rec is TotalCaloriesBurnedRecord && canTotalCal) ||
                         (rec is DistanceRecord && canDist)
+                }
+                if (canActiveCal) {
+                    hcWriter.deleteOwnRecordsInRange(
+                        recordClass = ActiveCaloriesBurnedRecord::class,
+                        startInstant = startInstant,
+                        endInstant = nowInstant,
+                        onWarning = warnLog
+                    )
+                }
+                if (canTotalCal) {
+                    hcWriter.deleteOwnRecordsInRange(
+                        recordClass = TotalCaloriesBurnedRecord::class,
+                        startInstant = startInstant,
+                        endInstant = nowInstant,
+                        onWarning = warnLog
+                    )
+                }
+                if (canDist) {
+                    hcWriter.deleteOwnRecordsInRange(
+                        recordClass = DistanceRecord::class,
+                        startInstant = startInstant,
+                        endInstant = nowInstant,
+                        onWarning = warnLog
+                    )
                 }
                 val written = hcWriter.insertRecordsChunked(mapped, warnLog)
                 val hasCal = raw.any { (it.activeCaloriesKcal ?: 0.0) > 0.0 || (it.totalCaloriesKcal ?: 0.0) > 0.0 }

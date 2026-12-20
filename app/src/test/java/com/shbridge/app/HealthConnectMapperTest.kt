@@ -5,11 +5,13 @@ import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import com.shbridge.app.healthconnect.HealthConnectMapper
 import com.shbridge.app.model.*
+import com.shbridge.app.samsung.SamsungHealthReader
 import com.shbridge.app.sync.BridgeSyncManager
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneOffset
 
 class HealthConnectMapperTest {
@@ -277,5 +279,53 @@ class HealthConnectMapperTest {
         assertEquals(SleepSessionRecord.STAGE_TYPE_DEEP, sRecord.stages[1].stage)
         assertEquals(SleepSessionRecord.STAGE_TYPE_REM, sRecord.stages[2].stage)
         assertTrue(sRecord.stages.zipWithNext().all { (a, b) -> !a.endTime.isAfter(b.startTime) })
+    }
+
+    @Test
+    fun stepBucketing_selectsAdaptiveGranularityAndDeterministicMinuteAlignedIds() {
+        assertEquals(1, SamsungHealthReader.stepGroupMinutesForRange(1L))
+        assertEquals(1, SamsungHealthReader.stepGroupMinutesForRange(7L))
+        assertEquals(5, SamsungHealthReader.stepGroupMinutesForRange(30L))
+        assertEquals(15, SamsungHealthReader.stepGroupMinutesForRange(90L))
+
+        val sampleTime = Instant.parse("2026-12-20T09:17:42Z")
+        assertEquals(
+            "steps_1m_${Instant.parse("2026-12-20T09:17:00Z").toEpochMilli()}",
+            SamsungHealthReader.buildStepBucketId(sampleTime, 1)
+        )
+        assertEquals(
+            "steps_5m_${Instant.parse("2026-12-20T09:15:00Z").toEpochMilli()}",
+            SamsungHealthReader.buildStepBucketId(sampleTime, 5)
+        )
+
+        val bucketStart = Instant.parse("2026-12-20T09:17:00Z")
+        val bucketEnd = Instant.parse("2026-12-20T09:18:00Z")
+        val bucket = BridgeStepBucket(
+            id = SamsungHealthReader.buildStepBucketId(bucketStart, 1),
+            startTime = bucketStart,
+            endTime = bucketEnd,
+            zoneOffset = utc,
+            count = 123L
+        )
+        val mapped = HealthConnectMapper.mapSteps(
+            items = listOf(bucket),
+            now = Instant.parse("2026-12-20T12:00:00Z"),
+            clientRecordVersion = 500L
+        )
+        assertEquals(1, mapped.size)
+        assertEquals(123L, mapped[0].count)
+        assertTrue(mapped[0].startTime.toEpochMilli() < mapped[0].endTime.toEpochMilli())
+        assertEquals("sh_bridge_steps_1m_${bucketStart.toEpochMilli()}", mapped[0].metadata.clientRecordId)
+    }
+
+    @Test
+    fun stepQuerySplit_usesSingle1MinuteTierForShortRanges_andSplitsRecent7DaysForLongRanges() {
+        val end = LocalDateTime.of(2026, 12, 20, 18, 14)
+        assertNull(SamsungHealthReader.computeStepQuerySplit(LocalDateTime.of(2026, 12, 20, 0, 0), end, 1L))
+        assertNull(SamsungHealthReader.computeStepQuerySplit(LocalDateTime.of(2026, 12, 14, 0, 0), end, 7L))
+        assertEquals(
+            LocalDateTime.of(2026, 12, 14, 0, 0),
+            SamsungHealthReader.computeStepQuerySplit(LocalDateTime.of(2026, 9, 22, 0, 0), end, 90L)
+        )
     }
 }

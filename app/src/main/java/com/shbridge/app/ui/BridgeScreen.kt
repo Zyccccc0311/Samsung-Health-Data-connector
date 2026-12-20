@@ -37,6 +37,7 @@ fun BridgeScreen(
     onRequestSamsungPermissions: () -> Unit,
     onRequestHcPermissions: () -> Unit,
     onOpenHcSettings: () -> Unit,
+    onAuditTodaySteps: () -> Unit,
     onToggleCategory: (MetricCategory) -> Unit,
     onSelectPreset: (Set<MetricCategory>) -> Unit,
     onSelectRange: (SyncRangePreset) -> Unit,
@@ -131,7 +132,8 @@ fun BridgeScreen(
                     state = state,
                     onRequestSamsungPermissions = onRequestSamsungPermissions,
                     onRequestHcPermissions = onRequestHcPermissions,
-                    onOpenHcSettings = onOpenHcSettings
+                    onOpenHcSettings = onOpenHcSettings,
+                    onAuditTodaySteps = onAuditTodaySteps
                 )
             }
 
@@ -252,7 +254,8 @@ private fun PermissionsStatusCard(
     state: BridgeUiState,
     onRequestSamsungPermissions: () -> Unit,
     onRequestHcPermissions: () -> Unit,
-    onOpenHcSettings: () -> Unit
+    onOpenHcSettings: () -> Unit,
+    onAuditTodaySteps: () -> Unit
 ) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -304,12 +307,14 @@ private fun PermissionsStatusCard(
                 HealthConnectAvailability.UNAVAILABLE -> "当前设备不支持 Health Connect"
             }
 
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text("Health Connect（写入）", fontWeight = FontWeight.Medium)
                     Text(
                         text = hcStatusText,
@@ -324,17 +329,50 @@ private fun PermissionsStatusCard(
                         }
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     FilledTonalButton(
                         onClick = onRequestHcPermissions,
-                        enabled = state.hcAvailability == HealthConnectAvailability.AVAILABLE && !state.isSyncing
+                        enabled = state.hcAvailability == HealthConnectAvailability.AVAILABLE && !state.isSyncing,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text("授权 HC")
+                        Text("授权 HC", maxLines = 1)
                     }
-                    OutlinedButton(onClick = onOpenHcSettings) {
-                        Text("设置")
+                    OutlinedButton(
+                        onClick = onAuditTodaySteps,
+                        enabled = state.hcAvailability == HealthConnectAvailability.AVAILABLE &&
+                            !state.isSyncing &&
+                            !state.isAuditingSteps,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (state.isAuditingSteps) "对账中..." else "步数对账", maxLines = 1)
                     }
+                    OutlinedButton(
+                        onClick = onOpenHcSettings,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("HC 设置", maxLines = 1)
+                    }
+                }
+            }
+
+            if (state.samsungHcConflictCount > 0) {
+                Surface(
+                    color = Color(0xFFFEF3C7),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "⚠️ 检测到三星健康仍开启了 ${state.samsungHcConflictCount} 项重叠的 HC 写入权限，会导致步数/热量在 HC 与 Muse 中虚高。请点「设置」关闭三星健康的 HC 写入权限并清理其旧记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF92400E),
+                        modifier = Modifier.padding(10.dp)
+                    )
                 }
             }
         }
@@ -398,7 +436,9 @@ private fun MetricPresetHeader(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             AssistChip(

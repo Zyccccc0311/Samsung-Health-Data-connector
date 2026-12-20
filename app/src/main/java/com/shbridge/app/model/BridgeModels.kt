@@ -12,8 +12,8 @@ enum class MetricCategory(
     val nativeSyncOftenMissing: Boolean = false
 ) {
     STEPS(
-        title = "步数 (按小时分桶)",
-        subtitle = "StepsType.TOTAL (小时级) → StepsRecord",
+        title = "步数 (分钟级高精度分桶)",
+        subtitle = "StepsType.TOTAL (1/5/15分钟级) → StepsRecord",
         nativeSyncOftenMissing = true
     ),
     ACTIVITY_SUMMARY(

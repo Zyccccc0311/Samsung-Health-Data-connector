@@ -5,14 +5,24 @@ import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
+import androidx.health.connect.client.request.AggregateRequest
+import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.time.TimeRangeFilter
 import com.shbridge.app.model.MetricCategory
 import kotlinx.coroutines.CancellationException
+import java.time.Instant
+import kotlin.reflect.KClass
 
 enum class HealthConnectAvailability {
     AVAILABLE,
     UPDATE_REQUIRED,
     UNAVAILABLE
 }
+
+data class HcStepsAuditReport(
+    val aggregatedTotal: Long,
+    val byOrigin: Map<String, Pair<Int, Long>>
+)
 
 /**
  * Manages Health Connect availability, feature checks, write permissions,
@@ -105,6 +115,75 @@ class HealthConnectWriter(private val context: Context) {
 
     suspend fun getGrantedPermissions(): Set<String> {
         return client.permissionController.getGrantedPermissions()
+    }
+
+    suspend fun deleteOwnRecordsInRange(
+        recordClass: KClass<out Record>,
+        startInstant: Instant,
+        endInstant: Instant,
+        onWarning: (String) -> Unit = {}
+    ) {
+        if (endInstant.toEpochMilli() <= startInstant.toEpochMilli()) return
+        try {
+            client.deleteRecords(
+                recordType = recordClass,
+                timeRangeFilter = TimeRangeFilter.between(startInstant, endInstant)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            onWarning("清理本应用旧 ${recordClass.simpleName} 记录失败: ${t.message ?: t::class.java.simpleName}")
+        }
+    }
+
+    suspend fun auditStepsInRange(
+        startInstant: Instant,
+        endInstant: Instant
+    ): HcStepsAuditReport {
+        if (endInstant.toEpochMilli() <= startInstant.toEpochMilli()) {
+            return HcStepsAuditReport(0L, emptyMap())
+        }
+        val filter = TimeRangeFilter.between(startInstant, endInstant)
+        val aggTotal = try {
+            val agg = client.aggregate(
+                AggregateRequest(
+                    metrics = setOf(StepsRecord.COUNT_TOTAL),
+                    timeRangeFilter = filter
+                )
+            )
+            agg[StepsRecord.COUNT_TOTAL] ?: 0L
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            0L
+        }
+
+        val countsByOrigin = LinkedHashMap<String, Int>()
+        val stepsByOrigin = LinkedHashMap<String, Long>()
+        var pageToken: String? = null
+        do {
+            val resp = client.readRecords(
+                ReadRecordsRequest(
+                    recordType = StepsRecord::class,
+                    timeRangeFilter = filter,
+                    pageToken = pageToken
+                )
+            )
+            for (record in resp.records) {
+                val origin = record.metadata.dataOrigin.packageName
+                countsByOrigin[origin] = (countsByOrigin[origin] ?: 0) + 1
+                stepsByOrigin[origin] = (stepsByOrigin[origin] ?: 0L) + record.count
+            }
+            pageToken = resp.pageToken
+        } while (!pageToken.isNullOrEmpty())
+
+        val byOrigin = countsByOrigin.keys.associateWith { pkg ->
+            (countsByOrigin[pkg] ?: 0) to (stepsByOrigin[pkg] ?: 0L)
+        }
+        return HcStepsAuditReport(
+            aggregatedTotal = aggTotal,
+            byOrigin = byOrigin
+        )
     }
 
     /**

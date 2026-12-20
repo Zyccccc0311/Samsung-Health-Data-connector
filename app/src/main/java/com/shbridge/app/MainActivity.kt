@@ -25,6 +25,12 @@ class MainActivity : ComponentActivity() {
         viewModel.onHealthConnectPermissionsResult(granted)
     }
 
+    private val hcAuditPermissionLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted ->
+        viewModel.onAuditPermissionResult(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -53,6 +59,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenHcSettings = {
                         openHealthConnectSettings()
+                    },
+                    onAuditTodaySteps = {
+                        viewModel.requestOrRunTodayStepsAudit { perms ->
+                            hcAuditPermissionLauncher.launch(perms)
+                        }
                     },
                     onToggleCategory = { viewModel.toggleCategory(it) },
                     onSelectPreset = { viewModel.selectPreset(it) },
